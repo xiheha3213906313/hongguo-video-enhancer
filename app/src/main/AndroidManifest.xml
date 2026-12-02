@@ -1,4 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.INTERNET" />
     <queries>
         <package android:name="com.phoenix.read" />
     </queries>
@@ -14,6 +15,7 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <service android:name=".RemoteTransportService" android:exported="true" />
         <provider android:name=".SettingsProvider" android:authorities="dev.hongguo.enhancer.settings" android:exported="true" android:grantUriPermissions="true" />
     </application>
 </manifest>

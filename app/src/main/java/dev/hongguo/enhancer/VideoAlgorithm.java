@@ -13,7 +13,11 @@ enum VideoAlgorithm {
     LIVE_ACTION_QUALITY_EASU("真人超分 · 高画质 2× + EASU", "真人高画质 + EASU"),
     RCAS("锐化（RCAS）", "锐化"),
     RESIZE("缩放", "缩放"),
-    IDENTITY("原尺寸", "原尺寸");
+    IDENTITY("原尺寸", "原尺寸"),
+    REMOTE_RTX("NVIDIA RTX VSR 1.8.2 · High Bitrate Low（Mode 16）· Mac", "RTX VSR 1.8.2 Mode 16"),
+    REMOTE_APPLE("Apple VideoToolbox 低延迟超分 · Mac", "Apple VideoToolbox 超分"),
+    REMOTE_PASSTHROUGH("直通 · Mac", "直通 · Mac"),
+    REMOTE_FALLBACK("FSR 1 · 手机", "FSR 1 · 手机");
 
     final String label;
     final String shortLabel;

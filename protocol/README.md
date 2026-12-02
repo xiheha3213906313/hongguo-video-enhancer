@@ -1,0 +1,26 @@
+# Remote video protocol v1
+
+The phone initiates two TLS connections to the same Mac port. It verifies the SHA-256 fingerprint of the leaf DER certificate. All wire integers are unsigned, big-endian. TCP boundaries are independent of message boundaries.
+
+## Pairing and session
+
+- The control connection opens with the bytes `48 47 53 52 01 01` followed by the 32-byte pairing secret. The server returns a random 16-byte ticket.
+- The media connection opens with `48 47 53 52 01 02` followed by the ticket. A ticket is single-use. Closing either connection ends the generation.
+- A new generation has a new ticket and new codec configurations. Session IDs are implicit in their distinct, authenticated connections. Recognition of late decoder output also uses a per-generation texture and callback.
+- The phone sends START. The Mac initializes the requested model and return encoder, then sends READY. Each sender sends CONFIG followed by a keyframe before any dependent frames.
+
+## Media messages
+
+Each message has a four-byte size including its one-byte message type. FRAME is limited to 4 MiB, and the other messages to 64 KiB including the type.
+
+| Type | ID | Payload |
+| --- | --- | --- |
+| START | 1 | Eight u32 values: codec, requested model, input width, input height, return width, return height, source fps, return bitrate in bits per second |
+| CONFIG | 2 | Annex B parameter sets, SPS/PPS for AVC or VPS/SPS/PPS for HEVC |
+| FRAME | 3 | u64 sequence, u64 source PTS in microseconds, u64 Android capture time in monotonic nanoseconds, byte keyframe flag, byte actual model, then one Annex B video access unit |
+| READY | 4 | Empty |
+| ERROR | 5 | Short UTF-8 diagnostic |
+
+Codec IDs are 1 for AVC and 2 for HEVC. Model IDs are 1 for RTX VSR Mode 16, 2 for Apple VideoToolbox low-latency super resolution, 3 for passthrough, and 4 for automatic selection in START. Uploaded frames use model 0. Returned frames always name the model that produced them.
+
+Only the phone interprets capture time for latency and discard decisions. The source PTS is passed through and its clock domain depends on the original playback route. Overflow or a format reset reconnects with fresh codec parameters and keyframes. Apply overload shedding to decoded images before inference. Preserve compressed reference frames until a new keyframe resets the stream.

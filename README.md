@@ -1,6 +1,6 @@
 # 红果视频增强
 
-为红果免费短剧 Android 版提供实时视频超分的 LSPosed 模块。支持追剧页和首页推荐流，可选原画、FSR 1、FSRCNN，以及真人超分的均衡和高画质两档。默认使用 FSR 1，输入上限为 720p，输出为 1080p。
+为红果免费短剧 Android 版提供实时视频超分的 LSPosed 模块。支持追剧页和首页推荐流，可选原画、FSR 1、FSRCNN，以及真人超分的均衡和高画质两档。默认使用 FSR 1，输入上限为 720p，输出为 1080p。也可将当前视频帧发送到 Apple 芯片 Mac，使用 RTX VSR 或 Apple VideoToolbox 超分后回显。
 
 ## 安装
 
@@ -19,6 +19,50 @@ Debug 测试包在推荐流和追剧页显示「对比」悬浮球。展开后�
 「超分遇到问题时」可选择「保持当前模型」「FSR 1」或「原画」。新配置默认保持当前模型，已有配置兼容此前的 FSR 1 回退。FSRCNN 选择保持时，超过 4× 的目标会将模块输出缓冲区限制到模型尺寸。模型无法渲染时保留当前窗口中最近提交的画面，并记录原因。真人超分遇到硬故障且当前窗口尚无可保留画面时恢复原画。
 
 状态角标与模块渲染的视频画面写入同一帧，可在截图和录屏中看到。「简洁」显示该帧的实际处理路径。「详细」还显示实际经过的分辨率、提交帧率、估算丢帧数、平均和 P95 帧耗时。
+
+## Mac 超分
+
+Mac 伴侣程序支持 `NVIDIA RTX VSR 1.8.2 · High Bitrate Low（Mode 16）`、`Apple VideoToolbox 低延迟超分` 和诊断用直通。使用独立的 Mac 输入上限、HEVC 优先的硬件传输和本地 FSR 1 回退。设置页选择模型，播放角标显示实际回显路径。
+
+### 构建与启动
+
+在 Apple 芯片 Mac 上使用带 macOS 26 或更新 SDK 的 Xcode、Swift 6.2 或更新版本，并准备 CMake 和 Ninja 供 Metal 库构建使用。
+
+```sh
+./mac-server/build-app.sh
+./mac-server/create-identity.sh
+open -n 'mac-server/.build/Hongguo VSR.app' --args \
+  --identity "$PWD/.local/hongguo-mac/identity.p12" \
+  --secret-file "$PWD/.local/hongguo-mac/secret.hex"
+```
+
+在「Mac 连接」填写地址、端口、证书 SHA-256 和 `.local/hongguo-mac/secret.hex` 中的配对密钥。证书指纹由身份生成脚本输出，Mac 启动时也会打印。重新配对可在手机撤销记录，在 Mac 使用新的密钥文件并重启服务。
+
+| 连接 | Mac 启动选项 | 手机设置 |
+| --- | --- | --- |
+| USB 调试 | 默认监听 `127.0.0.1:45678`。在 Mac 运行 `adb -d reverse --no-rebind tcp:45678 tcp:45678` | 地址 `127.0.0.1`，端口 45678 |
+| 局域网 | 增加 `--listen all --bonjour` | 选择「查找局域网 Mac」或输入 Mac 局域网地址 |
+| Tailscale | 增加 `--listen <Mac 的 tailnet IP>`，tailnet 策略允许对应手机访问 TCP 45678 | 输入该 IP 或 MagicDNS 名称 |
+
+### 导入 RTX VSR
+
+从 [NVIDIA 官方 Linux nvidia-vfx 0.1.0.1 软件包](https://pypi.nvidia.com/nvidia-vfx/)中取得兼容版本的 `nvvfx/libs/libnvidia-ngx-vsr.so.1.8.2`，按适用许可在本地使用。使用 [固定版 MLX-DLSS 转换器](https://github.com/iamwavecut/MLX-DLSS/blob/e6e030caabe5f023bf367dd8328718f7ef8fcf3e/docs/super-resolution.md)生成权重并计算哈希。
+
+```sh
+mlxdlss-weights extract-vsr libnvidia-ngx-vsr.so.1.8.2 .local/vsr.safetensors
+shasum -a 256 .local/vsr.safetensors
+```
+
+启动 Mac 程序时增加 `--weights "$PWD/.local/vsr.safetensors" --weights-sha256 <上一步哈希>`。权重、证书和私有密钥保存在本地。自动档优先选择已导入的 RTX VSR，随后尝试 Apple VideoToolbox。
+
+### 真机验证
+
+- 先用「直通 · Mac」对照红果原画，再选 RTX VSR。用同一片段验证 USB、局域网和 Tailscale，观察实际角标、显示帧率、Mac 推理耗时和 Android 诊断。
+- 当前回显采用低缓冲，限制返回帧的最大年龄为 100 ms。此值用于控制累积延迟。用外部闪光/提示音测试确认扬声器与蓝牙的实际音画偏差。诊断版可用 `adb logcat -s HongguoSR` 记录可观察的 `audioClock` 和 `videoClock`；验证音频可控且视频可提前提交后再开放 500–3000 ms 的缓冲模式。
+- 用 Mac 二进制的 `--benchmark clip.mp4 --model rtx --frames 300` 和相同权重选项测试竖屏样片。该命令报告串行处理和推理耗时。持续吞吐使用真机串流另测。540p 到 1080p 优先验收，再测试 720p 到 1440p。
+- 切集、暂停、拖动进度、退到后台和拔线时确认本地回退及旧帧隔离。诊断版只记录接口信息，受保护、HDR 及无法确认的播放路径保持本地播放。
+
+协议定义与边界见 [远程视频协议](protocol/README.md)。
 
 ## 诊断与验收
 

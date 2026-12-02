@@ -27,6 +27,7 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
         Diagnostics.info("module loaded version=" + BuildConfig.VERSION_NAME + " probe="
                 + BuildConfig.PROBE_ONLY + " sdk=" + android.os.Build.VERSION.SDK_INT);
         if (BuildConfig.PROBE_ONLY) {
+            AudioClockProbe.install();
             observe(app.classLoader, ENGINE, "setSurface", "setSurfaceSync", "setSurfaceHolder",
                     "_doSetPlayerSurface", "_doSetPlayerSurfaceTimeOut", "_doSetSurfaceTimeOut",
                     "_doExternalWindowUseSurface", "_doSetWindowClient", "setDisplayVideoSize");

@@ -1,6 +1,7 @@
 package dev.hongguo.enhancer;
 
 import android.app.Activity;
+import android.content.Context;
 import android.app.AndroidAppHelper;
 import android.app.Application;
 import android.database.ContentObserver;
@@ -79,6 +80,7 @@ final class PlaybackHooks {
         volatile long nominalFrameInterval;
         volatile boolean protectedOrHdr;
         volatile boolean textureHdr;
+        volatile boolean remoteSdr;
         volatile Session session;
 
         boolean restricted() { return protectedOrHdr || textureHdr; }
@@ -249,6 +251,13 @@ final class PlaybackHooks {
         };
         XposedBridge.hookAllMethods(type, "pause", stop);
         XposedBridge.hookAllMethods(type, "stop", stop);
+        XposedBridge.hookAllMethods(type, "seekTo", new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                Session session = sessionForPlayer(param.thisObject);
+                Render active = session == null ? null : session.render;
+                if (active != null) active.renderer.resetRemote();
+            }
+        });
 
         XC_MethodHook release = new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
@@ -666,6 +675,12 @@ final class PlaybackHooks {
             }
             @Override public void onActivityStarted(Activity activity) {}
             @Override public void onActivityPaused(Activity activity) {
+                for (Session session : sessions()) {
+                    if (session.target.activity() != activity) continue;
+                    session.foreground = false;
+                    Render active = session.render;
+                    if (active != null) active.renderer.resetRemote();
+                }
                 if (comparison != null) comparison.pause(activity);
             }
             @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
@@ -722,8 +737,10 @@ final class PlaybackHooks {
             if (session.target.activity() != activity) continue;
             session.owner.post(() -> {
                 if (!session.current()) return;
+                session.foreground = visible;
                 Render active = session.render;
                 if (active != null) {
+                    if (!visible) active.renderer.resetRemote();
                     active.renderer.resetPerformance();
                     if (visible && session.playing) active.renderer.expectFirstFrame(6000);
                     else if (!visible) active.renderer.cancelFirstFrameWatchdog();
@@ -739,9 +756,12 @@ final class PlaybackHooks {
         try (Cursor values = app.getContentResolver().query(Settings.URI, null, null, null, null)) {
             if (values != null && values.moveToFirst()) {
                 int fallbackColumn = values.getColumnIndex(Settings.FSRCNN_FALLBACK_KEY);
-                return Settings.validated(values.getInt(0), values.getInt(1),
+                Settings local = Settings.validated(values.getInt(0), values.getInt(1),
                         values.getInt(2), values.getInt(3) != 0,
                         fallbackColumn < 0 ? Settings.FALLBACK_FSR : values.getInt(fallbackColumn));
+                int profile = values.getColumnIndex("remoteProfile");
+                return profile < 0 ? local : local.withRemote(new Settings.RemoteOptions(values.getInt(profile),
+                        values.getInt(profile + 1), values.getInt(profile + 2), values.getLong(profile + 3)));
             }
         } catch (RuntimeException unavailable) {
             Log.d(TAG, "Preferences provider unavailable; trying LSPosed shared preferences");
@@ -775,7 +795,9 @@ final class PlaybackHooks {
                 if (engine == null) return;
                 CodecBinding binding = new CodecBinding(engine, session);
                 codecs.put((MediaCodec) param.thisObject, binding);
-                boolean restricted = hdr(format) || securePlayback(format);
+                engine.remoteSdr = false;
+                boolean restricted = hdr(format) || securePlayback(format)
+                        || ((MediaCodec) param.thisObject).getName().endsWith(".secure");
                 for (Object arg : param.args) {
                     if (arg instanceof MediaCrypto || arg instanceof MediaDescrambler) restricted = true;
                 }
@@ -788,6 +810,12 @@ final class PlaybackHooks {
                     return;
                 }
                 updateSource(binding, format);
+                param.setObjectExtra("hongguo.remote.sdr", engine);
+            }
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (!param.hasThrowable() && param.getObjectExtra("hongguo.remote.sdr") instanceof Engine engine) {
+                    engine.remoteSdr = true;
+                }
             }
         });
         XposedBridge.hookAllMethods(MediaCodec.class, "getOutputFormat", new XC_MethodHook() {
@@ -799,6 +827,14 @@ final class PlaybackHooks {
                 } else {
                     updateSource(binding, format);
                 }
+            }
+        });
+        XposedBridge.hookAllMethods(MediaCodec.class, "flush", new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                CodecBinding binding = codecs.get(param.thisObject);
+                Session session = binding == null ? null : binding.engine().session;
+                Render active = session == null ? null : session.render;
+                if (active != null) active.renderer.resetRemote();
             }
         });
         XposedBridge.hookAllMethods(MediaCodec.class, "release", new XC_MethodHook() {
@@ -853,7 +889,10 @@ final class PlaybackHooks {
         Session session = outputs.get(target);
         if (session == null) return;
         Render render = session.render;
-        if (render != null) render.renderer.screenChanged();
+        if (render != null) {
+            if (!target.visible) render.renderer.resetRemote();
+            render.renderer.screenChanged();
+        }
         else if (session.awaitingHost) session.owner.post(session::applyLatest);
         else session.owner.post(session::showOriginal);
     }
@@ -906,6 +945,7 @@ final class PlaybackHooks {
         final OutputPath path;
         final Handler owner;
         final PowerManager power;
+        final Application app;
         final Runnable originalStatus = this::showOriginal;
         final AtomicBoolean rebindOnPrepare = new AtomicBoolean();
         final AtomicBoolean reportedDisplaySurface = new AtomicBoolean();
@@ -920,7 +960,8 @@ final class PlaybackHooks {
         volatile UpscaleModel blockedModel;
         private volatile VideoAlgorithm comparisonAlgorithm;
         private boolean originalBound = true;
-        boolean playing = true;
+        volatile boolean playing = true;
+        volatile boolean foreground = true;
 
         Session(Object outputOwner, Object setterOwner, Member setter, Object[] args, Application app, Engine engine, Surface original,
                 ViewTargets.Destination destination, Settings settings, PlaybackScene scene, OutputPath path) {
@@ -939,6 +980,7 @@ final class PlaybackHooks {
             this.setter = setter;
             Looper caller = Looper.myLooper();
             owner = new Handler(caller == null ? Looper.getMainLooper() : caller);
+            this.app = app;
             power = app.getSystemService(PowerManager.class);
             applied = settings;
         }
@@ -1038,7 +1080,10 @@ final class PlaybackHooks {
             if (active != null) {
                 if (changed) active.renderer.resetPerformance();
                 if (value) active.renderer.expectFirstFrame(6000);
-                else active.renderer.cancelFirstFrameWatchdog();
+                else {
+                    active.renderer.cancelFirstFrameWatchdog();
+                    active.renderer.resetRemote();
+                }
             } else if (value) {
                 showOriginal();
                 applyLatest();
@@ -1239,6 +1284,11 @@ final class PlaybackHooks {
             });
         }
 
+        @Override public Context context() { return session.app; }
+        @Override public boolean canStream() {
+            return canPresent() && session.foreground && session.playing && session.target.visible
+                    && session.engine.remoteSdr;
+        }
         @Override public Resolution.Size screen() { return session.target.screen; }
         @Override public Resolution.Size source() { return session.source(); }
         @Override public long nominalFrameInterval() {

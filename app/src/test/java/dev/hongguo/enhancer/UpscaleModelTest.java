@@ -16,9 +16,16 @@ public final class UpscaleModelTest {
         assertStoredValue(4, UpscaleModel.LIVE_ACTION_QUALITY);
     }
 
+    @Test public void assignsDistinctValuesToMacModels() {
+        assertStoredValue(5, UpscaleModel.REMOTE_RTX);
+        assertStoredValue(6, UpscaleModel.REMOTE_APPLE);
+        assertStoredValue(7, UpscaleModel.REMOTE_AUTO);
+        assertStoredValue(8, UpscaleModel.REMOTE_DIRECT);
+    }
+
     @Test public void unknownStoredValuesUseFsr() {
         assertEquals(UpscaleModel.FSR_1, UpscaleModel.fromStoredValue(-1));
-        assertEquals(UpscaleModel.FSR_1, UpscaleModel.fromStoredValue(5));
+        assertEquals(UpscaleModel.FSR_1, UpscaleModel.fromStoredValue(9));
     }
 
     private static void assertStoredValue(int value, UpscaleModel model) {

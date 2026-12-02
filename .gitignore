@@ -5,3 +5,6 @@ local.properties
 *.iml
 .idea/
 **/.cxx/
+mac-server/.build/
+mac-server/.swiftpm/
+*.safetensors

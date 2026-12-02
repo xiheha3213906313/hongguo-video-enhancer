@@ -138,6 +138,7 @@ class SettingsActivity : ComponentActivity() {
     @Composable
     private fun SettingsPage() {
         val showDiagnostics = remember { mutableStateOf(false) }
+        val showRemote = remember { mutableStateOf(false) }
         Scaffold { insets ->
             Box(
                 modifier = Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets).imePadding(),
@@ -194,10 +195,14 @@ class SettingsActivity : ComponentActivity() {
                     }
                     Spacer(Modifier.height(12.dp))
                     Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(0.dp)) {
+                        SuperArrow(title = "Mac 连接", onClick = { showRemote.value = true })
+                        SettingsDivider()
                         SuperArrow(title = "诊断日志", onClick = { showDiagnostics.value = true })
                     }
                 }
             }
+
+            if (showRemote.value) RemoteSettings(showRemote)
 
             var log by remember { mutableStateOf<DiagnosticLog?>(null) }
             LaunchedEffect(showDiagnostics.value) {
@@ -230,6 +235,70 @@ class SettingsActivity : ComponentActivity() {
                         showDiagnostics.value = false
                     },
                 )
+            }
+        }
+    }
+
+    @OptIn(ExperimentalLayoutApi::class)
+    @Composable
+    private fun RemoteSettings(show: androidx.compose.runtime.MutableState<Boolean>) {
+        val saved = remember { RemotePreferences.read(this) }
+        var host by remember { mutableStateOf(saved.host()) }
+        var port by remember { mutableStateOf(saved.port().toString()) }
+        var pin by remember { mutableStateOf(saved.fingerprint()) }
+        var secret by remember { mutableStateOf(saved.secret()) }
+        val profiles = listOf(360, 540, 720)
+        var profile by remember { mutableStateOf(saved.profile()) }
+        var upload by remember { mutableStateOf(saved.uploadMbps().takeIf { it > 0 }?.toString().orEmpty()) }
+        var download by remember { mutableStateOf(saved.downloadMbps().takeIf { it > 0 }?.toString().orEmpty()) }
+        var status by remember { mutableStateOf("") }
+
+        SuperDialog(show = show, title = "Mac 连接", onDismissRequest = { show.value = false }) {
+            Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("USB 可填写 127.0.0.1。Tailscale 填写 tailnet IP 或 MagicDNS 名称。")
+                TextField(value = host, onValueChange = { host = it }, label = "Mac 地址", singleLine = true)
+                TextField(value = port, onValueChange = { port = it }, label = "端口", singleLine = true)
+                TextField(value = pin, onValueChange = { pin = it }, label = "Mac 证书 SHA-256", singleLine = true)
+                TextField(
+                    value = secret, onValueChange = { secret = it }, label = "配对密钥", singleLine = true,
+                    visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
+                )
+                OptionRow("Mac 输入上限", "${profile}p", profiles.map { "${it}p" },
+                    profiles.indexOf(profile).coerceAtLeast(0)) { profile = profiles[it] }
+                TextField(value = upload, onValueChange = { upload = it }, label = "上传 Mbps（留空自动）", singleLine = true)
+                TextField(value = download, onValueChange = { download = it }, label = "回传 Mbps（留空自动）", singleLine = true)
+                Text("当前为低缓冲模式。延迟缓冲需要验证红果的音频时钟。")
+                if (status.isNotEmpty()) Text(status)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(text = "查找局域网 Mac", onClick = {
+                        status = "正在查找局域网 Mac…"
+                        RemoteDiscovery.scan(this@SettingsActivity) { address, number ->
+                            host = address
+                            port = number.toString()
+                            status = "已找到 Mac，请核对证书和配对密钥"
+                        }
+                        ui.postDelayed({
+                            if (status == "正在查找局域网 Mac…") status = "没有发现 Mac，可手动输入地址"
+                        }, 6500)
+                    })
+                    TextButton(text = "撤销配对", onClick = {
+                        RemotePreferences("", RemotePreferences.PORT, "", "", 540, 0, 0).save(this@SettingsActivity)
+                        show.value = false
+                    })
+                    TextButton(text = "保存", onClick = {
+                        val up = if (upload.isBlank()) 0 else upload.toIntOrNull() ?: -1
+                        val down = if (download.isBlank()) 0 else download.toIntOrNull() ?: -1
+                        val preferences = RemotePreferences(host.trim(), port.toIntOrNull() ?: 0,
+                            pin.trim().replace(":", ""), secret.trim(), profile, up, down)
+                        if (!preferences.paired() || up !in 0..64 || down !in 0..64) {
+                            status = "请核对地址、端口、各含 64 个十六进制字符的证书指纹与密钥"
+                        } else {
+                            preferences.save(this@SettingsActivity)
+                            show.value = false
+                        }
+                    })
+                }
             }
         }
     }

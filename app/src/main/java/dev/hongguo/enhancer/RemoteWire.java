@@ -1,0 +1,83 @@
+package dev.hongguo.enhancer;
+
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
+import java.util.Arrays;
+
+final class RemoteWire {
+    static final int MAGIC = 0x48475352;
+    static final int VERSION = 1;
+    static final int CONTROL = 1, MEDIA = 2;
+    static final int START = 1, CONFIG = 2, FRAME = 3, READY = 4, ERROR = 5;
+    static final int AVC = 1, HEVC = 2;
+    static final int RTX = 1, APPLE = 2, PASSTHROUGH = 3, AUTOMATIC = 4;
+    static final int MAX_PACKET = 4 * 1024 * 1024;
+    static final int MAX_CONFIG = 64 * 1024;
+    static final int META_SIZE = 26;
+
+    record Packet(int type, byte[] payload) {}
+
+    static void hello(DataOutputStream out, int role, byte[] secret) throws IOException {
+        out.writeInt(MAGIC);
+        out.writeByte(VERSION);
+        out.writeByte(role);
+        out.write(secret);
+        out.flush();
+    }
+
+    static Packet read(DataInputStream in) throws IOException {
+        int size = in.readInt();
+        if (size <= 0 || size > MAX_PACKET) throw new IOException("无效的超分消息大小");
+        int type = in.readUnsignedByte();
+        if (type < START || type > ERROR || (type != FRAME && size > MAX_CONFIG)) {
+            throw new IOException("无效的超分消息类型");
+        }
+        byte[] data = new byte[size - 1];
+        in.readFully(data);
+        return new Packet(type, data);
+    }
+
+    static void write(DataOutputStream out, int type, byte[] payload) throws IOException {
+        if (payload.length >= MAX_PACKET) throw new IOException("超分消息过大");
+        out.writeInt(payload.length + 1);
+        out.writeByte(type);
+        out.write(payload);
+        out.flush();
+    }
+
+    static byte[] hex(String raw, int bytes) {
+        if (raw.length() != bytes * 2) throw new IllegalArgumentException("长度错误");
+        byte[] result = new byte[bytes];
+        for (int i = 0; i < bytes; i++) {
+            int high = Character.digit(raw.charAt(i * 2), 16);
+            int low = Character.digit(raw.charAt(i * 2 + 1), 16);
+            if (high < 0 || low < 0) throw new IllegalArgumentException("不是十六进制值");
+            result[i] = (byte) (high * 16 + low);
+        }
+        return result;
+    }
+
+    // Surface encoders may return either Annex B or four-byte length-prefixed access units.
+    static byte[] annexB(byte[] bytes) throws IOException {
+        if (bytes.length >= 5 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 0 && bytes[3] == 1) {
+            return bytes;
+        }
+        boolean shortPrefix = bytes.length >= 4 && bytes[0] == 0 && bytes[1] == 0 && bytes[2] == 1;
+        byte[] result = Arrays.copyOf(bytes, bytes.length);
+        int offset = 0;
+        while (offset + 4 < bytes.length) {
+            long size = 0;
+            for (int i = 0; i < 4; i++) size = (size << 8) | (bytes[offset + i] & 255);
+            if (size == 0 || size > bytes.length - offset - 4) break;
+            result[offset] = result[offset + 1] = result[offset + 2] = 0;
+            result[offset + 3] = 1;
+            offset += (int) size + 4;
+        }
+        if (offset > 0 && offset == bytes.length) return result;
+        if (shortPrefix) return bytes;
+        throw new IOException("无效的视频访问单元");
+    }
+
+    private RemoteWire() {}
+}

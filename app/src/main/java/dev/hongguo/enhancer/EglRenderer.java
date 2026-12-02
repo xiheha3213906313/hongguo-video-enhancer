@@ -1,5 +1,6 @@
 package dev.hongguo.enhancer;
 
+import android.content.Context;
 import android.graphics.SurfaceTexture;
 import android.hardware.DataSpace;
 import android.opengl.EGLConfig;
@@ -32,6 +33,8 @@ final class EglRenderer {
     private static final long WINDOW_RETRY_TIMEOUT_MS = 250;
 
     interface Output {
+        Context context();
+        boolean canStream();
         Resolution.Size screen();
         Resolution.Size source();
         long nominalFrameInterval();
@@ -60,6 +63,7 @@ final class EglRenderer {
     private EGLSurface window = EGL_NO_SURFACE;
     private EGLConfig eglConfig;
     private GlPipeline pipeline;
+    private RemoteRender remote;
     private SurfaceTexture decoderTexture;
     private Surface decoderSurface;
     private int oes;
@@ -139,6 +143,15 @@ final class EglRenderer {
             require(eglChooseConfig(display, attributes, 0, configs, 0, 1, count, 0) && count[0] > 0,
                     "eglChooseConfig");
             eglConfig = configs[0];
+            int[] recordable = java.util.Arrays.copyOf(attributes, attributes.length + 2);
+            recordable[attributes.length - 1] = RemoteRender.EGL_RECORDABLE_ANDROID;
+            recordable[attributes.length] = EGL_TRUE;
+            recordable[attributes.length + 1] = EGL_NONE;
+            if (eglChooseConfig(display, recordable, 0, configs, 0, 1, count, 0) && count[0] > 0) {
+                eglConfig = configs[0];
+            } else {
+                eglGetError();
+            }
             bootstrap = eglCreatePbufferSurface(display, eglConfig,
                     new int[]{EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE}, 0);
             require(bootstrap != EGL_NO_SURFACE, "eglCreatePbufferSurface");
@@ -193,8 +206,10 @@ final class EglRenderer {
         if (pipeline != null && modelChanged && (settings.model().isLiveAction() || next.model().isLiveAction())) {
             pipeline.resetTextures();
         }
+        boolean remoteChanged = !next.remote().equals(settings.remote());
         settings = next;
-        if (modelChanged || geometryChanged || fallbackChanged) {
+        if (remoteChanged || modelChanged || geometryChanged) stopRemote();
+        if (modelChanged || geometryChanged || fallbackChanged || remoteChanged) {
             resetRenderingModel();
             resetMetrics();
         } else if (!styleChanged) {
@@ -216,10 +231,24 @@ final class EglRenderer {
             retryWindowAt = retryWindowUntil = 0;
             firstFrame = false;
             lastTextureTimestamp = 0;
+            stopRemote();
             plan = null;
             resetRenderingModel();
             resetMetrics();
         });
+    }
+
+    void resetRemote() { handler.post(this::stopRemote); }
+
+    private void stopRemote() {
+        if (remote != null) remote.close();
+        remote = null;
+    }
+
+    private void redrawForRemote() {
+        if (closed || plan == null || !output.canPresent()) return;
+        optionsDirty = true;
+        drawFrame(false);
     }
 
     private void resetRenderingModel() {
@@ -321,6 +350,7 @@ final class EglRenderer {
             boolean changedPlan = geometryChanged || optionsDirty;
             optionsDirty = false;
             if (geometryChanged) {
+                stopRemote();
                 modelUnavailable = false;
                 surfaceLimit = null;
                 modelProblems.clear();
@@ -365,7 +395,19 @@ final class EglRenderer {
             }
             VideoAlgorithm executed;
             List<Resolution.Size> stages;
-            if (renderingModel == UpscaleModel.NONE) {
+            RemoteRender.Decision returned = RemoteRender.Decision.LOCAL;
+            if (renderingModel.isRemote() && output.canStream()) {
+                if (remote == null) remote = new RemoteRender(output.context(), handler, this::redrawForRemote);
+                returned = remote.draw(settings, source, actualWindow, output.nominalFrameInterval(),
+                        display, eglConfig, context, window, pipeline, oes, matrix, began, timestamp / 1000, freshFrame);
+                if (returned.waiting()) return;
+            } else {
+                stopRemote();
+            }
+            if (returned.algorithm() != null) {
+                executed = returned.algorithm();
+                stages = List.of(returned.size());
+            } else if (renderingModel == UpscaleModel.NONE) {
                 pipeline.presentOriginal(oes, matrix, actualWindow.width(), actualWindow.height());
                 executed = VideoAlgorithm.ORIGINAL;
                 stages = List.of();
@@ -384,6 +426,9 @@ final class EglRenderer {
                 stages.add(plan.input());
                 stages.addAll(result.stages());
                 executed = result.algorithm();
+                if (renderingModel.isRemote() && (executed == VideoAlgorithm.FSR || executed == VideoAlgorithm.EASU)) {
+                    executed = VideoAlgorithm.REMOTE_FALLBACK;
+                }
                 if (executed == VideoAlgorithm.IDENTITY && (!plan.source().equals(plan.input())
                         || !plan.input().equals(actualWindow))) executed = VideoAlgorithm.RESIZE;
             }
@@ -426,7 +471,8 @@ final class EglRenderer {
                         + " output=" + plan.output() + " window=" + actualWindow);
             }
             long finished = System.nanoTime();
-            if (freshFrame) report(finished, timestamp, finished - began,
+            if (freshFrame || returned.algorithm() != null) report(finished,
+                    returned.algorithm() == null ? timestamp : returned.ptsUs() * 1000, finished - began,
                     changedAlgorithm || changedPlan || changedWindow || changedStages);
             else showStatus();
         } catch (RuntimeException | IOException | LinkageError failure) {
@@ -654,6 +700,7 @@ final class EglRenderer {
         handler.removeCallbacks(checkFirstFrame);
         handler.removeCallbacks(retryWindow);
         try {
+            stopRemote();
             if (decoderSurface != null) decoderSurface.release();
             if (decoderTexture != null) decoderTexture.release();
             if (pipeline != null) pipeline.close();

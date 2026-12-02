@@ -4,7 +4,13 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
 
-record Settings(UpscaleModel model, int input, int output, boolean detailed, int fsrcnnFallback) {
+record Settings(UpscaleModel model, int input, int output, boolean detailed, int fsrcnnFallback,
+        RemoteOptions remote) {
+    record RemoteOptions(int profile, int upload, int download, long revision) {}
+
+    Settings(UpscaleModel model, int input, int output, boolean detailed, int fsrcnnFallback) {
+        this(model, input, output, detailed, fsrcnnFallback, new RemoteOptions(540, 0, 0, 0));
+    }
     static final String TARGET = "com.phoenix.read";
     static final String PREFS = "video";
     static final Uri URI = Uri.parse("content://dev.hongguo.enhancer.settings/options");
@@ -36,7 +42,11 @@ record Settings(UpscaleModel model, int input, int output, boolean detailed, int
     }
 
     Settings withModel(UpscaleModel selected) {
-        return model == selected ? this : new Settings(selected, input, output, detailed, fsrcnnFallback);
+        return model == selected ? this : new Settings(selected, input, output, detailed, fsrcnnFallback, remote);
+    }
+
+    Settings withRemote(RemoteOptions options) {
+        return new Settings(model, input, output, detailed, fsrcnnFallback, options);
     }
 
     @SuppressWarnings("deprecation")
