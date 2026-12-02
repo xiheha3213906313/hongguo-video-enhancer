@@ -1,0 +1,525 @@
+package dev.hongguo.enhancer;
+
+import android.graphics.SurfaceTexture;
+import android.hardware.DataSpace;
+import android.opengl.EGLConfig;
+import android.opengl.EGLContext;
+import android.opengl.EGLDisplay;
+import android.opengl.EGLSurface;
+import android.opengl.EGLExt;
+import android.os.Handler;
+import android.os.HandlerThread;
+import android.os.PowerManager;
+import android.os.SystemClock;
+import android.view.Surface;
+
+import java.io.IOException;
+import java.util.ArrayList;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.Locale;
+
+import static android.opengl.EGL14.*;
+import static android.opengl.GLES30.*;
+
+final class EglRenderer {
+    interface Output {
+        Resolution.Size screen();
+        Resolution.Size source();
+        long nominalFrameInterval();
+        int thermalStatus();
+        void frame(StatusIndicator.Frame frame);
+        void failed(String reason);
+    }
+
+    private final HandlerThread thread = new HandlerThread("HongguoSR-EGL");
+    private final Handler handler;
+    private final Surface destination;
+    private Settings settings;
+    private final Output output;
+    private final String apkPath;
+    private final String session;
+    private final float[] matrix = new float[16];
+    private final int[] dimension = new int[1];
+    private final CompletableFuture<Surface> prepared = new CompletableFuture<>();
+    private final CompletableFuture<Void> stopped = new CompletableFuture<>();
+    private EGLDisplay display = EGL_NO_DISPLAY;
+    private EGLContext context = EGL_NO_CONTEXT;
+    private EGLSurface bootstrap = EGL_NO_SURFACE;
+    private EGLSurface window = EGL_NO_SURFACE;
+    private EGLConfig eglConfig;
+    private GlPipeline pipeline;
+    private SurfaceTexture decoderTexture;
+    private Surface decoderSurface;
+    private int oes;
+    private volatile boolean closed;
+    private boolean started;
+    private boolean firstFrame;
+    private int mode;
+    private String fallback;
+    private boolean lightGpu;
+    private Resolution.Plan plan;
+    private Resolution.Size screenUsed;
+    private Resolution.Size requestedWindow;
+    private Resolution.Size reportedWindow;
+    private List<Resolution.Size> reportedStages = List.of();
+    private Resolution.Size surfaceLimit;
+    private boolean modelUnavailable;
+    private final Set<String> aiProblems = new LinkedHashSet<>();
+    private long lastTextureTimestamp;
+    private long interval = 33_333_333L;
+    private long windowStart;
+    private long windowCost;
+    private int windowFrames;
+    private int overloadedWindows;
+    private final FrameMetrics metrics = new FrameMetrics();
+    private FrameMetrics.Sample sample;
+    private long lastSubmitNs;
+    private long statusAt;
+    private long loggedAt;
+    private long totalFrames;
+    private VideoAlgorithm algorithm;
+    private boolean optionsDirty;
+    private final Runnable redrawForScreen = () -> {
+        if (plan != null && destinationIsValid()) drawFrame(false);
+    };
+    private final Runnable checkFirstFrame = () -> {
+        if (!firstFrame && !closed && !modelUnavailable) fail("播放器启动后，模块未收到首帧", null);
+    };
+
+    EglRenderer(Surface destination, Settings settings, Output output, String apkPath, String session) {
+        this.destination = destination;
+        this.settings = settings;
+        this.output = output;
+        this.apkPath = apkPath;
+        this.session = session;
+        mode = settings.mode();
+        thread.start();
+        handler = new Handler(thread.getLooper());
+        handler.post(this::prepare);
+    }
+
+    Surface awaitInput() throws Exception {
+        return prepared.get(550, TimeUnit.MILLISECONDS);
+    }
+
+    private void prepare() {
+        if (closed) return;
+        try {
+            display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+            require(display != EGL_NO_DISPLAY && eglInitialize(display, new int[2], 0, new int[2], 0),
+                    "eglInitialize");
+            int[] attributes = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
+                    EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR, EGL_RED_SIZE, 8,
+                    EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 0, EGL_NONE};
+            EGLConfig[] configs = new EGLConfig[1];
+            int[] count = new int[1];
+            require(eglChooseConfig(display, attributes, 0, configs, 0, 1, count, 0) && count[0] > 0,
+                    "eglChooseConfig");
+            eglConfig = configs[0];
+            context = eglCreateContext(display, eglConfig, EGL_NO_CONTEXT,
+                    new int[]{EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE}, 0);
+            require(context != EGL_NO_CONTEXT, "eglCreateContext");
+            bootstrap = eglCreatePbufferSurface(display, eglConfig,
+                    new int[]{EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE}, 0);
+            require(bootstrap != EGL_NO_SURFACE && eglMakeCurrent(display, bootstrap, bootstrap, context),
+                    "eglMakeCurrent(pbuffer)");
+            oes = GlPipeline.texture(GlPipeline.EXTERNAL);
+            decoderTexture = new SurfaceTexture(oes);
+            Resolution.Size size = output.source();
+            if (size != null) decoderTexture.setDefaultBufferSize(size.width(), size.height());
+            decoderTexture.setOnFrameAvailableListener(texture -> drawFrame(true), handler);
+            decoderSurface = new Surface(decoderTexture);
+            prepared.complete(decoderSurface);
+        } catch (RuntimeException | LinkageError failure) {
+            prepared.completeExceptionally(failure);
+        }
+    }
+
+    void accepted() {
+        handler.post(() -> {
+            if (closed) return;
+            started = true;
+            drawFrameIfPending();
+        });
+    }
+
+    void settingsChanged(Settings next) {
+        handler.post(() -> {
+            if (closed) return;
+            boolean modeChanged = next.mode() != settings.mode();
+            boolean geometryChanged = next.input() != settings.input() || next.output() != settings.output();
+            boolean fallbackChanged = next.aiFallback() != settings.aiFallback();
+            settings = next;
+            if (!modeChanged && !geometryChanged && !fallbackChanged) return;
+            mode = next.mode();
+            lightGpu = false;
+            fallback = null;
+            aiProblems.clear();
+            modelUnavailable = false;
+            surfaceLimit = null;
+            resetMetrics();
+            optionsDirty = true;
+            if (plan != null && destinationIsValid()) drawFrame(false);
+        });
+    }
+
+    void resetPerformance() {
+        handler.post(this::resetMetrics);
+    }
+
+    private void resetMetrics() {
+        metrics.reset();
+        sample = null;
+        statusAt = loggedAt = lastSubmitNs = windowStart = windowCost = 0;
+        windowFrames = overloadedWindows = 0;
+        interval = 33_333_333L;
+    }
+
+    private boolean pending;
+    private void drawFrameIfPending() {
+        if (pending) drawFrame(true);
+    }
+
+    void expectFirstFrame(int timeoutMillis) {
+        handler.post(() -> {
+            if (closed || firstFrame || modelUnavailable) return;
+            handler.removeCallbacks(checkFirstFrame);
+            handler.postDelayed(checkFirstFrame, timeoutMillis);
+        });
+    }
+
+    void cancelFirstFrameWatchdog() {
+        handler.post(() -> handler.removeCallbacks(checkFirstFrame));
+    }
+
+    void sourceChanged(Resolution.Size size) {
+        handler.post(() -> {
+            if (!closed && decoderTexture != null) decoderTexture.setDefaultBufferSize(size.width(), size.height());
+        });
+    }
+
+    void screenChanged() {
+        if (closed) return;
+        handler.removeCallbacks(redrawForScreen);
+        handler.post(redrawForScreen);
+    }
+
+    private boolean destinationIsValid() {
+        return !closed && destination.isValid();
+    }
+
+    private void drawFrame(boolean freshFrame) {
+        if (closed) return;
+        if (!started) {
+            pending = true;
+            return;
+        }
+        pending = false;
+        try {
+            long began = System.nanoTime();
+            Resolution.Size screen = output.screen();
+            Resolution.Size previousScreen = screenUsed;
+            boolean changedScreen = screen != null && !screen.equals(previousScreen);
+            long timestamp = lastTextureTimestamp;
+            Resolution.Size source;
+            if (freshFrame) {
+                decoderTexture.updateTexImage();
+                timestamp = decoderTexture.getTimestamp();
+                if (timestamp > 0 && timestamp == lastTextureTimestamp) {
+                    if (changedScreen || optionsDirty) drawFrame(false);
+                    return;
+                }
+                if (android.os.Build.VERSION.SDK_INT >= 33 && isHdr(decoderTexture.getDataSpace())) {
+                    fail("HDR 画面", null);
+                    return;
+                }
+                source = output.source();
+                if (source == null) return;
+                decoderTexture.getTransformMatrix(matrix);
+                if (Math.abs(matrix[1]) > Math.abs(matrix[0])) source = source.rotated();
+            } else {
+                if (!changedScreen && !optionsDirty) return;
+                source = plan.source();
+            }
+            if (screen == null) return;
+            Resolution.Plan next = Resolution.plan(source, settings.input(), settings.output(), screen);
+            boolean geometryChanged = !next.equals(plan) || changedScreen;
+            boolean changedPlan = geometryChanged || optionsDirty;
+            optionsDirty = false;
+            if (geometryChanged) {
+                modelUnavailable = false;
+                surfaceLimit = null;
+                aiProblems.clear();
+            }
+            if (pipeline != null && !next.equals(plan)) pipeline.resetTextures();
+            plan = next;
+            screenUsed = screen;
+            if (freshFrame && lastSubmitNs > 0 && began - lastSubmitNs >= FrameMetrics.IDLE_NS) resetMetrics();
+            if (freshFrame && lastSubmitNs > 0 && lastTextureTimestamp > 0 && timestamp > lastTextureTimestamp) {
+                long gap = timestamp - lastTextureTimestamp;
+                if (gap >= 8_000_000 && gap <= 100_000_000) interval = (interval * 7 + gap) / 8;
+            }
+            lastTextureTimestamp = timestamp;
+            if (modelUnavailable) return;
+            Resolution.Size target = plan.output();
+            if (mode == Settings.AI && settings.aiFallback() == Settings.KEEP_MODEL) {
+                if (surfaceLimit != null) target = surfaceLimit;
+                else if (Resolution.modelScale(plan.input(), target) > Resolution.MAX_MODEL_SCALE) {
+                    handleAiProblem("所需超分倍率超过 4×，按原生 4× 尺寸输出", null, false);
+                    target = Resolution.limitToModel(plan.input(), target);
+                }
+            }
+            ensureWindow(target, changedScreen);
+            Resolution.Size actualWindow = actualWindow();
+            GlPipeline.Result result;
+            int scale = Resolution.modelScale(plan.input(), actualWindow);
+            if (mode == Settings.AI && scale > 1
+                    && output.thermalStatus() >= PowerManager.THERMAL_STATUS_SEVERE
+                    && !handleAiProblem("设备温度过高", null, false)) return;
+            if (mode == Settings.AI && scale > Resolution.MAX_MODEL_SCALE) {
+                if (settings.aiFallback() == Settings.KEEP_MODEL) {
+                    surfaceLimit = Resolution.limitToModel(plan.input(), actualWindow);
+                    ensureWindow(surfaceLimit, false);
+                    actualWindow = actualWindow();
+                    scale = Resolution.modelScale(plan.input(), actualWindow);
+                    if (scale > Resolution.MAX_MODEL_SCALE) {
+                        handleAiProblem("输出窗口无法限制到模型尺寸", null, true);
+                        return;
+                    }
+                    handleAiProblem("所需超分倍率超过 4×，按原生 4× 尺寸输出", null, false);
+                } else if (!handleAiProblem("所需超分倍率超过 4×", null, false)) return;
+            }
+            if (mode == Settings.AI) {
+                try {
+                    result = pipeline.renderAi(pipeline.fromDecoder(oes, matrix, plan), scale);
+                    pipeline.present(result.texture(), actualWindow.width(), actualWindow.height());
+                    if (scale > 1) {
+                        glFinish();
+                        GlPipeline.check("finishing AI frame");
+                    }
+                } catch (RuntimeException | IOException failure) {
+                    for (int i = 0; i < 8 && glGetError() != GL_NO_ERROR; i++) {
+                        // Drain model errors before reusing this context for FSR.
+                    }
+                    pipeline.resetTextures();
+                    if (!handleAiProblem("AI " + scale + "× 渲染不可用", failure, true)) return;
+                    result = renderGpu(actualWindow);
+                }
+            } else {
+                result = renderGpu(actualWindow);
+            }
+            long presentation = System.nanoTime();
+            // Decoder timestamps can be media PTS or nanoseconds on the monotonic clock.
+            if (freshFrame && timestamp > presentation && timestamp - presentation < 20_000_000L) {
+                presentation = timestamp;
+            }
+            EGLExt.eglPresentationTimeANDROID(display, window, presentation);
+            require(eglSwapBuffers(display, window), "eglSwapBuffers");
+            boolean changedWindow = !actualWindow.equals(reportedWindow);
+            if (changedWindow) {
+                reportedWindow = actualWindow;
+                Diagnostics.info(session + " window=" + actualWindow + " requested=" + requestedWindow);
+            }
+            List<Resolution.Size> stages = new ArrayList<>(result.stages().size() + 1);
+            stages.add(plan.input());
+            stages.addAll(result.stages());
+            boolean changedStages = !stages.equals(reportedStages);
+            if (changedStages) reportedStages = List.copyOf(stages);
+            VideoAlgorithm executed = result.algorithm();
+            if (executed == VideoAlgorithm.IDENTITY && (!plan.source().equals(plan.input())
+                    || !plan.input().equals(actualWindow))) executed = VideoAlgorithm.RESIZE;
+            boolean changedAlgorithm = executed != algorithm;
+            if (changedAlgorithm && algorithm != null) resetMetrics();
+            algorithm = executed;
+            if (changedAlgorithm || changedPlan || changedWindow || changedStages) logPlan();
+            if (!firstFrame) {
+                firstFrame = true;
+                handler.removeCallbacks(checkFirstFrame);
+                Diagnostics.info(session + " firstFrame output=" + plan.output() + " window=" + actualWindow);
+            }
+            if (changedScreen && previousScreen != null) {
+                Diagnostics.info(session + " screenChanged " + previousScreen + " -> " + screen
+                        + " output=" + plan.output() + " window=" + actualWindow);
+            }
+            long finished = System.nanoTime();
+            if (freshFrame) report(finished, timestamp, finished - began,
+                    changedAlgorithm || changedPlan || changedWindow || changedStages);
+            else showStatus();
+        } catch (RuntimeException | IOException | LinkageError failure) {
+            fail("视频渲染失败", failure);
+        }
+    }
+
+    private Resolution.Size actualWindow() {
+        return new Resolution.Size(windowSize(EGL_WIDTH), windowSize(EGL_HEIGHT));
+    }
+
+    private GlPipeline.Result renderGpu(Resolution.Size actualWindow) {
+        GlPipeline.Result result = pipeline.renderGpu(pipeline.fromDecoder(oes, matrix, plan),
+                plan.output(), lightGpu);
+        pipeline.present(result.texture(), actualWindow.width(), actualWindow.height());
+        return result;
+    }
+
+    private void ensureWindow(Resolution.Size size, boolean changedScreen) throws IOException {
+        if (size.equals(requestedWindow) && (!changedScreen
+                || (windowSize(EGL_WIDTH) == size.width() && windowSize(EGL_HEIGHT) == size.height()))) {
+            return;
+        }
+        OutputWindow.load(apkPath);
+        if (window != EGL_NO_SURFACE) {
+            require(eglMakeCurrent(display, bootstrap, bootstrap, context), "eglMakeCurrent(resize)");
+            require(eglDestroySurface(display, window), "eglDestroySurface(resize)");
+            window = EGL_NO_SURFACE;
+        }
+        int result = OutputWindow.setBufferSize(destination, size.width(), size.height());
+        if (result != 0) throw new IllegalStateException("Could not resize Surface: " + result);
+        requestedWindow = size;
+        window = eglCreateWindowSurface(display, eglConfig, destination, new int[]{EGL_NONE}, 0);
+        require(window != EGL_NO_SURFACE, "eglCreateWindowSurface");
+        require(eglMakeCurrent(display, window, window, context), "eglMakeCurrent(window)");
+        if (pipeline == null) pipeline = new GlPipeline(apkPath);
+    }
+
+    private int windowSize(int key) {
+        require(eglQuerySurface(display, window, key, dimension, 0) && dimension[0] > 0,
+                "eglQuerySurface");
+        return dimension[0];
+    }
+
+    private static boolean isHdr(int dataSpace) {
+        int transfer = DataSpace.getTransfer(dataSpace);
+        return transfer == DataSpace.TRANSFER_ST2084 || transfer == DataSpace.TRANSFER_HLG;
+    }
+
+    private void report(long ended, long timestamp, long elapsed, boolean statusChanged) {
+        long now = SystemClock.uptimeMillis();
+        lastSubmitNs = ended;
+        totalFrames++;
+        FrameMetrics.Sample next = metrics.record(ended, timestamp, elapsed, output.nominalFrameInterval());
+        boolean newSample = next != sample;
+        sample = next;
+        if (newSample && now - loggedAt >= 5000) {
+            loggedAt = now;
+            Diagnostics.info(String.format(Locale.ROOT,
+                    "%s stats: algorithm=%s submitted=%d submittedFps=%.1f estimatedDropped=%d avgMs=%.1f p95Ms=%.1f total=%d",
+                    session, algorithm, sample.submitted(), sample.fps(), sample.estimatedDropped(),
+                    sample.avgMs(), sample.p95Ms(), totalFrames));
+        }
+        if (windowStart == 0) windowStart = now;
+        windowFrames++;
+        windowCost += elapsed;
+        if (statusChanged || newSample || statusAt == 0 || now - statusAt >= 560) {
+            statusAt = now;
+            showStatus();
+        }
+        if (now - windowStart < 1400 || windowFrames < 12) return;
+        boolean overloaded = windowCost / windowFrames > interval * 0.85;
+        overloadedWindows = overloaded ? overloadedWindows + 1 : 0;
+        windowStart = now;
+        windowFrames = 0;
+        windowCost = 0;
+        if (overloadedWindows < 2) return;
+        if (mode == Settings.AI) {
+            if (algorithm == VideoAlgorithm.FSRCNNX || algorithm == VideoAlgorithm.FSRCNN_3X
+                    || algorithm == VideoAlgorithm.FSRCNN_4X) {
+                handleAiProblem("AI 超出帧预算", null, false);
+            }
+        } else if (!lightGpu) {
+            lightGpu = true;
+            fallback = "GPU 降载";
+            Diagnostics.info(session + " " + fallback + " output=" + plan.output());
+        }
+        overloadedWindows = 0;
+    }
+
+    private void showStatus() {
+        output.frame(new StatusIndicator.Frame(plan.source(), screenUsed, reportedStages,
+                reportedWindow, algorithm, sample));
+    }
+
+    private boolean handleAiProblem(String reason, Throwable failure, boolean cannotRender) {
+        if (settings.aiFallback() == Settings.FALLBACK_ORIGINAL) {
+            fail(reason + "，已切换原画", failure);
+            return false;
+        }
+        if (settings.aiFallback() == Settings.FALLBACK_FSR) {
+            mode = Settings.GPU;
+            fallback = reason + "，已切换 FSR 1";
+            if (failure == null) Diagnostics.info(session + " fallback=" + fallback);
+            else Diagnostics.warning(session + " fallback=" + fallback, failure);
+            return true;
+        }
+        if (aiProblems.add(reason) || failure != null) {
+            if (failure == null) Diagnostics.info(session + " keep model: " + reason);
+            else Diagnostics.warning(session + " keep model: " + reason, failure);
+        }
+        if (cannotRender) {
+            modelUnavailable = true;
+            handler.removeCallbacks(checkFirstFrame);
+        }
+        return !cannotRender;
+    }
+
+    private void logPlan() {
+        Diagnostics.info(session + " source=" + plan.source() + " input=" + plan.input()
+                + " screen=" + screenUsed + " output=" + plan.output() + " window=" + reportedWindow
+                + " stages=" + reportedStages + currentMode() + " algorithm=" + algorithm
+                + " fallback=" + fallback + " aiProblems=" + aiProblems);
+    }
+
+    private String currentMode() {
+        return mode == Settings.AI ? " mode=AI" : lightGpu ? " mode=GPU-light" : " mode=GPU";
+    }
+
+    private void fail(String reason, Throwable failure) {
+        if (closed) return;
+        Diagnostics.warning(session + " " + reason, failure);
+        // Release our producer on the original surface before restoring the player producer.
+        closed = true;
+        dispose();
+        output.failed(reason);
+    }
+
+    void close() {
+        if (closed) return;
+        closed = true;
+        handler.removeCallbacksAndMessages(null);
+        handler.post(this::dispose);
+    }
+
+    void afterClose(Runnable callback) {
+        close();
+        stopped.thenRun(callback);
+    }
+
+    private void dispose() {
+        handler.removeCallbacks(checkFirstFrame);
+        try {
+            if (decoderSurface != null) decoderSurface.release();
+            if (decoderTexture != null) decoderTexture.release();
+            if (pipeline != null) pipeline.close();
+            if (oes != 0) glDeleteTextures(1, new int[]{oes}, 0);
+            if (display != EGL_NO_DISPLAY) {
+                if (requestedWindow != null && destination.isValid()) OutputWindow.setBufferSize(destination, 0, 0);
+                eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                if (window != EGL_NO_SURFACE) eglDestroySurface(display, window);
+                if (bootstrap != EGL_NO_SURFACE) eglDestroySurface(display, bootstrap);
+                if (context != EGL_NO_CONTEXT) eglDestroyContext(display, context);
+                eglReleaseThread();
+            }
+        } finally {
+            if (totalFrames > 0) Diagnostics.info(session + " ended totalSubmitted=" + totalFrames);
+            thread.quitSafely();
+            stopped.complete(null);
+        }
+    }
+
+    private static void require(boolean success, String action) {
+        if (!success) throw new IllegalStateException(action + ": EGL 0x" + Integer.toHexString(eglGetError()));
+    }
+}

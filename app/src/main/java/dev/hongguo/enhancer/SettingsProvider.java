@@ -1,0 +1,81 @@
+package dev.hongguo.enhancer;
+
+import android.content.ContentProvider;
+import android.content.ContentValues;
+import android.database.Cursor;
+import android.database.MatrixCursor;
+import android.net.Uri;
+import android.os.Binder;
+import android.os.Bundle;
+import android.os.Process;
+import android.os.SystemClock;
+import android.util.Log;
+
+public final class SettingsProvider extends ContentProvider {
+    private static final long ACTIVE_TIMEOUT_MS = 2800;
+    private String activeAlgorithm;
+    private long activeAt;
+
+    @Override public boolean onCreate() { return true; }
+
+    @Override public Cursor query(Uri uri, String[] projection, String selection,
+            String[] selectionArgs, String sortOrder) {
+        checkCaller();
+        if (Settings.ACTIVE_URI.equals(uri)) return active();
+        if (!Settings.URI.equals(uri)) throw new IllegalArgumentException("Unknown URI");
+        Settings settings = Settings.read(Settings.preferences(getContext()));
+        MatrixCursor result = new MatrixCursor(new String[]{"mode", "input", "output", "detailed",
+                Settings.AI_FALLBACK}, 1);
+        result.addRow(new Object[]{settings.mode(), settings.input(), settings.output(),
+                settings.detailed() ? 1 : 0, settings.aiFallback()});
+        return result;
+    }
+
+    @Override public Bundle call(String method, String arg, Bundle extras) {
+        checkCaller();
+        if ("reportAlgorithm".equals(method) && Settings.TARGET.equals(getCallingPackage())) {
+            reportAlgorithm(arg);
+            return Bundle.EMPTY;
+        }
+        if (!"appendDiagnostics".equals(method) || extras == null) {
+            throw new IllegalArgumentException("Unknown provider operation");
+        }
+        String lines = extras.getString("lines");
+        Bundle result = new Bundle();
+        if (lines == null || lines.isEmpty() || lines.length() > 40_000) return result;
+        try {
+            LocalLog.append(getContext(), lines);
+            result.putBoolean("stored", true);
+        } catch (java.io.IOException failure) {
+            Log.w("HongguoSR", "Could not store diagnostics", failure);
+        }
+        return result;
+    }
+
+    private synchronized Cursor active() {
+        MatrixCursor result = new MatrixCursor(new String[]{"algorithm"}, 1);
+        if (activeAlgorithm != null && SystemClock.elapsedRealtime() - activeAt < ACTIVE_TIMEOUT_MS) {
+            result.addRow(new Object[]{activeAlgorithm});
+        }
+        return result;
+    }
+
+    private synchronized void reportAlgorithm(String name) {
+        VideoAlgorithm algorithm = name == null ? null : VideoAlgorithm.valueOf(name);
+        activeAlgorithm = algorithm == null ? null : algorithm.label;
+        activeAt = SystemClock.elapsedRealtime();
+    }
+
+    private void checkCaller() {
+        if (Binder.getCallingUid() != Process.myUid() && !Settings.TARGET.equals(getCallingPackage())) {
+            throw new SecurityException("Caller is outside the module scope");
+        }
+    }
+
+    @Override public String getType(Uri uri) { return null; }
+    @Override public Uri insert(Uri uri, ContentValues values) { throw new UnsupportedOperationException(); }
+    @Override public int delete(Uri uri, String selection, String[] args) { throw new UnsupportedOperationException(); }
+    @Override public int update(Uri uri, ContentValues values, String selection, String[] args) {
+        throw new UnsupportedOperationException();
+    }
+}

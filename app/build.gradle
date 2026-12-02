@@ -1,0 +1,50 @@
+plugins {
+    id 'com.android.application'
+}
+
+android {
+    namespace 'dev.hongguo.enhancer'
+    compileSdk 36
+    ndkVersion '27.0.12077973'
+
+    defaultConfig {
+        applicationId 'dev.hongguo.enhancer'
+        minSdk 28
+        targetSdk 34
+        versionCode 6
+        versionName '0.1.5'
+        buildConfigField 'boolean', 'PROBE_ONLY', 'false'
+        ndk { abiFilters 'arm64-v8a' }
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    externalNativeBuild {
+        ndkBuild { path file('src/main/jni/Android.mk') }
+    }
+
+    packaging {
+        jniLibs { useLegacyPackaging = false }
+    }
+
+    buildTypes {
+        release { minifyEnabled false }
+        diagnostic {
+            initWith debug
+            buildConfigField 'boolean', 'PROBE_ONLY', 'true'
+            versionNameSuffix '-diagnostic'
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    compileOnly 'de.robv.android.xposed:api:82'
+    testImplementation 'junit:junit:4.13.2'
+}
