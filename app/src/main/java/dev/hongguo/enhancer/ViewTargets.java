@@ -14,10 +14,12 @@ import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.TextureView;
 import android.view.View;
+import android.view.Window;
 
 import java.lang.ref.WeakReference;
 import java.util.Collections;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
@@ -26,9 +28,9 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 
 final class ViewTargets {
-    static final class Target {
+    final class Target {
         private final WeakReference<View> view;
-        private final Consumer<Target> screenChanged;
+        private WeakReference<Activity> lastHost = new WeakReference<>(null);
         volatile boolean secure;
         volatile boolean visible;
         volatile Resolution.Size screen;
@@ -37,9 +39,8 @@ final class ViewTargets {
         private WeakReference<SurfaceTexture> texture = new WeakReference<>(null);
         private boolean textureDetached;
 
-        Target(View view, Consumer<Target> screenChanged) {
+        Target(View view) {
             this.view = new WeakReference<>(view);
-            this.screenChanged = screenChanged;
         }
 
         View view() { return view.get(); }
@@ -48,34 +49,68 @@ final class ViewTargets {
             View video = view();
             if (video == null) return;
             Resolution.Size next = displaySize(video);
-            if (next != null) {
-                Resolution.Size previous = screen;
-                if (!next.equals(previous)) {
-                    screen = next;
-                    if (previous != null) screenChanged.accept(this);
-                }
-            }
+            boolean displayChanged = next != null && !next.equals(screen);
+            if (displayChanged) screen = next;
             Rect area = new Rect();
             visible = video.isShown() && video.getGlobalVisibleRect(area)
                     && area.width() > 0 && area.height() > 0;
+            Activity host = activity();
+            boolean hostChanged = host != lastHost.get();
+            if (hostChanged) lastHost = new WeakReference<>(host);
+            if (displayChanged || hostChanged) changed.accept(this);
         }
 
         Activity activity() {
             View video = view();
-            Context context = video == null ? null : video.getContext();
-            while (context instanceof ContextWrapper) {
-                if (context instanceof Activity activity) return activity;
-                Context next = ((ContextWrapper) context).getBaseContext();
-                if (next == context) break;
-                context = next;
+            if (video == null) return null;
+            if (video.isAttachedToWindow()) {
+                Activity owner = windowActivity(video.getRootView());
+                if (owner != null) return owner;
             }
-            return null;
+            // A pooled video view can keep the Context of an earlier host.
+            for (View parent = parentOf(video); parent != null; parent = parentOf(parent)) {
+                Activity owner = contextActivity(parent.getContext());
+                if (owner != null) return owner;
+            }
+            return contextActivity(video.getContext());
         }
 
         String activityName() {
             Activity activity = activity();
             return activity == null ? "unknown" : activity.getClass().getName();
         }
+    }
+
+    private static View parentOf(View view) {
+        return view.getParent() instanceof View parent ? parent : null;
+    }
+
+    private static Activity contextActivity(Context context) {
+        while (context instanceof ContextWrapper wrapper) {
+            if (context instanceof Activity activity) return activity;
+            Context next = wrapper.getBaseContext();
+            if (next == context) break;
+            context = next;
+        }
+        return null;
+    }
+
+    private Activity windowActivity(View root) {
+        synchronized (activities) {
+            for (Activity activity : activities) {
+                Window window = activity.getWindow();
+                if (window != null && window.peekDecorView() == root) return activity;
+            }
+        }
+        return null;
+    }
+
+    void activityCreated(Activity activity) {
+        activities.add(activity);
+    }
+
+    void activityDestroyed(Activity activity) {
+        activities.remove(activity);
     }
 
     record Destination(Target target, int generation, Object window) {}
@@ -91,6 +126,8 @@ final class ViewTargets {
     }
 
     private final Map<View, Target> views = Collections.synchronizedMap(new WeakHashMap<>());
+    private final Set<Activity> activities = Collections.synchronizedSet(
+            Collections.newSetFromMap(new WeakHashMap<>()));
     private final Map<Surface, Target> surfaces = Collections.synchronizedMap(new WeakHashMap<>());
     private final Map<Surface, WeakReference<SurfaceTexture>> textureSurfaces =
             Collections.synchronizedMap(new WeakHashMap<>());
@@ -98,13 +135,13 @@ final class ViewTargets {
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Consumer<Target> hardened;
     private final BiConsumer<Target, String> destroyed;
-    private final Consumer<Target> screenChanged;
+    private final Consumer<Target> changed;
     private boolean observingDisplays;
 
-    ViewTargets(Consumer<Target> hardened, BiConsumer<Target, String> destroyed, Consumer<Target> screenChanged) {
+    ViewTargets(Consumer<Target> hardened, BiConsumer<Target, String> destroyed, Consumer<Target> changed) {
         this.hardened = hardened;
         this.destroyed = destroyed;
-        this.screenChanged = screenChanged;
+        this.changed = changed;
         XposedBridge.hookAllConstructors(SurfaceView.class, new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 watchHolder((SurfaceView) param.thisObject);
@@ -269,7 +306,7 @@ final class ViewTargets {
         synchronized (views) {
             Target old = views.get(video);
             if (old != null) return old;
-            target = new Target(video, screenChanged);
+            target = new Target(video);
             views.put(video, target);
         }
         Runnable register = () -> {
@@ -278,7 +315,10 @@ final class ViewTargets {
             video.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> target.update());
             video.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
                 @Override public void onViewAttachedToWindow(View view) { target.update(); }
-                @Override public void onViewDetachedFromWindow(View view) { target.visible = false; }
+                @Override public void onViewDetachedFromWindow(View view) {
+                    target.visible = false;
+                    target.lastHost.clear();
+                }
             });
         };
         if (Looper.myLooper() == Looper.getMainLooper()) register.run();
@@ -290,14 +330,14 @@ final class ViewTargets {
         DisplayManager displays = context.getApplicationContext().getSystemService(DisplayManager.class);
         if (displays == null) return;
         displays.registerDisplayListener(new DisplayManager.DisplayListener() {
-            @Override public void onDisplayAdded(int id) { refreshDisplays(); }
-            @Override public void onDisplayRemoved(int id) { refreshDisplays(); }
-            @Override public void onDisplayChanged(int id) { refreshDisplays(); }
+            @Override public void onDisplayAdded(int id) { refreshTargets(); }
+            @Override public void onDisplayRemoved(int id) { refreshTargets(); }
+            @Override public void onDisplayChanged(int id) { refreshTargets(); }
         }, ui);
         observingDisplays = true;
     }
 
-    private void refreshDisplays() {
+    void refreshTargets() {
         synchronized (views) {
             for (Target target : views.values()) target.update();
         }

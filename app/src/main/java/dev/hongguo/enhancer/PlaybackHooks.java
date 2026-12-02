@@ -18,6 +18,7 @@ import android.os.PowerManager;
 import android.util.Log;
 import android.view.Surface;
 import android.view.SurfaceHolder;
+import android.view.TextureView;
 import android.view.View;
 
 import java.lang.ref.WeakReference;
@@ -92,7 +93,7 @@ final class PlaybackHooks {
 
     PlaybackHooks(ClassLoader loader, String apkPath) {
         this.apkPath = apkPath;
-        targets = new ViewTargets(this::viewSecured, this::surfaceDestroyed, this::screenChanged);
+        targets = new ViewTargets(this::viewSecured, this::surfaceDestroyed, this::targetChanged);
         Class<?> engine = XposedHelpers.findClassIfExists(ModuleEntry.ENGINE, loader);
         Class<?> player = XposedHelpers.findClassIfExists(ModuleEntry.PLAYER, loader);
         textureSurfaceClass = XposedHelpers.findClassIfExists(ModuleEntry.VIDEO_SURFACE, loader);
@@ -102,6 +103,17 @@ final class PlaybackHooks {
             return;
         }
 
+        Application app = AndroidAppHelper.currentApplication();
+        if (app != null) {
+            observeActivities(app);
+        } else {
+            XposedBridge.hookAllMethods(Application.class, "attach", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    if (!param.hasThrowable() && param.thisObject instanceof Application attached
+                            && Settings.TARGET.equals(attached.getPackageName())) observeActivities(attached);
+                }
+            });
+        }
         hookEngine(engine);
         hookPlayer(player);
         if (textureSurfaceClass != null) hookTextureOutput(textureSurfaceClass);
@@ -471,6 +483,7 @@ final class PlaybackHooks {
                 if (old.rebindOnPrepare.get()) param.setObjectExtra(REUSED, old);
                 return;
             }
+            if (old.awaitingHost) old.owner.post(old::applyLatest);
             if (old.blockedMode < 0) return;
         }
         if (old != null || (!textureOutput && (textureInput != null
@@ -482,7 +495,7 @@ final class PlaybackHooks {
         Session candidate = eligibleSession(outputOwner, param.thisObject, param.method, param.args, original, source, path);
         if (candidate == null) return;
         Settings prefs = candidate.applied;
-        if (prefs.mode() != Settings.ORIGINAL) {
+        if (!candidate.awaitingHost && prefs.mode() != Settings.ORIGINAL) {
             Render next = candidate.prepareRender(prefs);
             if (next != null) param.args[0] = next.input;
             else candidate.blockedMode = prefs.mode();
@@ -503,22 +516,33 @@ final class PlaybackHooks {
         if (original == null || !original.isValid()) return null;
         ViewTargets.Destination destination = targets.get(original);
         ViewTargets.Target target = destination == null ? null : destination.target();
-        if (target == null || target.secure || target.screen == null) {
+        if (target == null || target.secure) {
             Diagnostics.info("original: " + (target == null ? "unregistered surface via " + setter.getName()
                     + " type=" + original.getClass().getName() + " id=" + System.identityHashCode(original)
-                    : target.secure ? "secure surface" : "display not ready"));
+                    : "secure surface"));
             return null;
         }
-        String activityName = target.activityName();
-        PlaybackScene scene = PlaybackScene.forActivity(activityName);
-        if (scene == null) {
+        Activity activity = target.activity();
+        PlaybackScene scene = activity == null ? null : PlaybackScene.forActivity(activity.getClass().getName());
+        View view = target.view();
+        // Hongguo tags its pooled video views before attaching them to a playback window.
+        boolean waitForHost = path == OutputPath.TEXTURE && view instanceof TextureView
+                && "VIDEO_VIEW_TAG".equals(view.getTag());
+        if (scene == null && (activity != null || !waitForHost)) {
             Diagnostics.info("original: unsupported activity via " + setter.getName() + " " + describe(target));
             return null;
+        }
+        if (target.screen == null) {
+            if (!waitForHost) {
+                Diagnostics.info("original: display not ready via " + setter.getName() + " " + describe(target));
+                return null;
+            }
+            scene = null;
         }
         Application app = AndroidAppHelper.currentApplication();
         if (app == null) return null;
         if (source == null || source.restricted()) {
-            Diagnostics.info("original scene=" + scene.label + (source == null
+            Diagnostics.info("original" + (scene == null ? "" : " scene=" + scene.label) + (source == null
                     ? ": engine unavailable via " + setter.getName() : ": protected or HDR video")
                     + " surface=" + System.identityHashCode(original) + " " + describe(target));
             return null;
@@ -606,26 +630,38 @@ final class PlaybackHooks {
         return !(result instanceof Integer code) || code >= 0;
     }
 
+    private synchronized void observeActivities(Application app) {
+        if (observingActivities) return;
+        app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
+            @Override public void onActivityPreCreated(Activity activity, Bundle state) {
+                targets.activityCreated(activity);
+            }
+
+            @Override public void onActivityCreated(Activity activity, Bundle state) {
+                targets.activityCreated(activity);
+            }
+
+            @Override public void onActivityResumed(Activity activity) {
+                targets.activityCreated(activity);
+                refreshSettings(app);
+                targets.refreshTargets();
+                resetVisiblePerformance(activity, true);
+            }
+
+            @Override public void onActivityStopped(Activity activity) {
+                resetVisiblePerformance(activity, false);
+            }
+
+            @Override public void onActivityDestroyed(Activity activity) { targets.activityDestroyed(activity); }
+            @Override public void onActivityStarted(Activity activity) {}
+            @Override public void onActivityPaused(Activity activity) {}
+            @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
+        });
+        observingActivities = true;
+    }
+
     private synchronized Settings observeSettings(Application app) {
-        if (!observingActivities) {
-            app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
-                @Override public void onActivityResumed(Activity activity) {
-                    refreshSettings(app);
-                    resetVisiblePerformance(activity, true);
-                }
-
-                @Override public void onActivityStopped(Activity activity) {
-                    resetVisiblePerformance(activity, false);
-                }
-
-                @Override public void onActivityCreated(Activity activity, Bundle state) {}
-                @Override public void onActivityStarted(Activity activity) {}
-                @Override public void onActivityPaused(Activity activity) {}
-                @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
-                @Override public void onActivityDestroyed(Activity activity) {}
-            });
-            observingActivities = true;
-        }
+        observeActivities(app);
         if (!observingSettings) {
             try {
                 app.getContentResolver().registerContentObserver(Settings.URI, false,
@@ -783,13 +819,13 @@ final class PlaybackHooks {
         }
     }
 
-    private void screenChanged(ViewTargets.Target target) {
-        for (Session session : sessions()) {
-            if (session.target != target) continue;
-            Render render = session.render;
-            if (render != null) render.renderer.screenChanged();
-            else session.owner.post(session::showOriginal);
-        }
+    private void targetChanged(ViewTargets.Target target) {
+        Session session = outputs.get(target);
+        if (session == null) return;
+        Render render = session.render;
+        if (render != null) render.renderer.screenChanged();
+        else if (session.awaitingHost) session.owner.post(session::applyLatest);
+        else session.owner.post(session::showOriginal);
     }
 
     private static String describe(ViewTargets.Target target) {
@@ -812,7 +848,7 @@ final class PlaybackHooks {
         final WeakReference<Object> player;
         final WeakReference<Object> setterOwner;
         final WeakReference<Object> nativePlayer;
-        final String name;
+        final String id = "session=" + IDS.incrementAndGet();
         final Object[] args;
         final Member setter;
         final Engine engine;
@@ -827,6 +863,8 @@ final class PlaybackHooks {
         final Runnable originalStatus = this::showOriginal;
         final AtomicBoolean rebindOnPrepare = new AtomicBoolean();
         final AtomicBoolean reportedDisplaySurface = new AtomicBoolean();
+        volatile String name;
+        volatile boolean awaitingHost;
         volatile Render render;
         volatile boolean restoringOriginal;
         volatile Resolution.Size codecSize;
@@ -841,7 +879,8 @@ final class PlaybackHooks {
             player = new WeakReference<>(outputOwner);
             this.setterOwner = new WeakReference<>(setterOwner);
             nativePlayer = path == OutputPath.WINDOW ? new WeakReference<>(nativeWindow.player(outputOwner)) : null;
-            name = "session=" + IDS.incrementAndGet() + " scene=" + scene.label;
+            awaitingHost = scene == null;
+            name = id + " scene=" + (awaitingHost ? "waiting-for-host" : scene.label);
             this.original = original;
             generation = destination.generation();
             this.engine = engine;
@@ -854,7 +893,7 @@ final class PlaybackHooks {
             owner = new Handler(caller == null ? Looper.getMainLooper() : caller);
             power = app.getSystemService(PowerManager.class);
             applied = settings;
-            indicator = new StatusIndicator(target.view(), settings.detailed(), name);
+            indicator = new StatusIndicator(target.view(), settings.detailed(), awaitingHost ? id : name);
         }
 
         boolean current() {
@@ -887,7 +926,7 @@ final class PlaybackHooks {
             if (active != null) {
                 active.accept();
                 if (path != OutputPath.PLAYER && target.visible) active.renderer.expectFirstFrame(3000);
-            } else {
+            } else if (!awaitingHost) {
                 owner.post(originalStatus);
             }
             Diagnostics.info(name + " binding source=" + source() + " screen="
@@ -948,7 +987,7 @@ final class PlaybackHooks {
 
         void showOriginal() {
             owner.removeCallbacks(originalStatus);
-            if (!current() || render != null || restoringOriginal) return;
+            if (!current() || awaitingHost || render != null || restoringOriginal) return;
             indicator.frame(new StatusIndicator.Frame(source(), target.screen, List.of(), null,
                     VideoAlgorithm.ORIGINAL, null));
             if (playing) owner.postDelayed(originalStatus, 1000);
@@ -959,6 +998,8 @@ final class PlaybackHooks {
         void applyLatest() {
             Settings wanted = latest;
             if (!current() || wanted == null) return;
+            boolean resolvedHost = awaitingHost;
+            if (resolvedHost && !resolveHost()) return;
             Settings previous = applied;
             applied = wanted;
             indicator.detailed(wanted.detailed());
@@ -976,8 +1017,22 @@ final class PlaybackHooks {
                 return;
             }
             if (wanted.mode() == Settings.ORIGINAL || wanted.mode() == blockedMode
-                    || target.secure || engine.restricted()) return;
+                    || target.secure || engine.restricted()) {
+                if (resolvedHost) showOriginal();
+                return;
+            }
             bindEnhancement(wanted);
+        }
+
+        private boolean resolveHost() {
+            View view = target.view();
+            if (target.screen == null || view == null || !view.isAttachedToWindow()) return false;
+            PlaybackScene scene = PlaybackScene.forActivity(target.activityName());
+            if (scene == null) return false;
+            name = id + " scene=" + scene.label;
+            awaitingHost = false;
+            Diagnostics.info(name + " playback host attached " + describe(target));
+            return true;
         }
 
         private void bindEnhancement(Settings wanted) {
