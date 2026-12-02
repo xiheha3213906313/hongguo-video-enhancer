@@ -19,6 +19,7 @@ import java.lang.ref.WeakReference;
 import java.util.Collections;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
 import de.robv.android.xposed.XC_MethodHook;
@@ -33,6 +34,8 @@ final class ViewTargets {
         volatile Resolution.Size screen;
         volatile int generation;
         private volatile WeakReference<Surface> holderSurface = new WeakReference<>(null);
+        private WeakReference<SurfaceTexture> texture = new WeakReference<>(null);
+        private boolean textureDetached;
 
         Target(View view, Consumer<Target> screenChanged) {
             this.view = new WeakReference<>(view);
@@ -69,15 +72,13 @@ final class ViewTargets {
             return null;
         }
 
-        String scene() {
+        String activityName() {
             Activity activity = activity();
-            if (activity == null) return "unknown";
-            String name = activity.getClass().getName();
-            if (name.endsWith(".ShortSeriesActivity")) return "episodes";
-            if (name.endsWith(".MainFragmentActivity")) return "feed";
-            return name;
+            return activity == null ? "unknown" : activity.getClass().getName();
         }
     }
+
+    record Destination(Target target, int generation, Object window) {}
 
     static Resolution.Size displaySize(View video) {
         Display display = video.getDisplay();
@@ -91,14 +92,16 @@ final class ViewTargets {
 
     private final Map<View, Target> views = Collections.synchronizedMap(new WeakHashMap<>());
     private final Map<Surface, Target> surfaces = Collections.synchronizedMap(new WeakHashMap<>());
+    private final Map<Surface, WeakReference<SurfaceTexture>> textureSurfaces =
+            Collections.synchronizedMap(new WeakHashMap<>());
     private final Map<SurfaceTexture, Target> textures = Collections.synchronizedMap(new WeakHashMap<>());
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final Consumer<Target> hardened;
-    private final Consumer<Surface> destroyed;
+    private final BiConsumer<Target, String> destroyed;
     private final Consumer<Target> screenChanged;
     private boolean observingDisplays;
 
-    ViewTargets(Consumer<Target> hardened, Consumer<Surface> destroyed, Consumer<Target> screenChanged) {
+    ViewTargets(Consumer<Target> hardened, BiConsumer<Target, String> destroyed, Consumer<Target> screenChanged) {
         this.hardened = hardened;
         this.destroyed = destroyed;
         this.screenChanged = screenChanged;
@@ -118,23 +121,103 @@ final class ViewTargets {
                 }
             }
         });
-        XposedBridge.hookAllMethods(TextureView.class, "getSurfaceTexture", new XC_MethodHook() {
+        // TextureView creates the native window before it calls onSurfaceTextureAvailable.
+        // The listener can hand a new Surface to the player without calling the getter.
+        if (XposedBridge.hookAllMethods(TextureView.class, "nCreateNativeWindow", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
-                if (!(param.getResult() instanceof SurfaceTexture texture)) return;
-                TextureView view = (TextureView) param.thisObject;
-                textures.put(texture, watch(view));
+                if (!param.hasThrowable() && param.args[0] instanceof SurfaceTexture texture) {
+                    registerTexture((TextureView) param.thisObject, texture);
+                }
+            }
+        }).isEmpty()) {
+            XposedBridge.hookAllMethods(TextureView.class, "getSurfaceTexture", new XC_MethodHook() {
+                @Override protected void afterHookedMethod(MethodHookParam param) {
+                    if (param.getResult() instanceof SurfaceTexture texture) {
+                        registerTexture((TextureView) param.thisObject, texture);
+                    }
+                }
+            });
+        }
+        XposedBridge.hookAllMethods(TextureView.class, "nDestroyNativeWindow", new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                Target target = views.get(param.thisObject);
+                if (target == null || param.hasThrowable()) return;
+                synchronized (textures) {
+                    SurfaceTexture texture = target.texture.get();
+                    if (texture == null || target.textureDetached) return;
+                    // The app can keep this texture, and its producer, across a view detach.
+                    target.textureDetached = true;
+                }
+                Diagnostics.info("TextureView window detached view=" + System.identityHashCode(param.thisObject));
+            }
+        });
+        XposedBridge.hookAllMethods(SurfaceTexture.class, "release", new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (param.hasThrowable()) return;
+                Target target;
+                synchronized (textures) {
+                    target = textures.remove(param.thisObject);
+                    if (target == null) return;
+                    target.texture.clear();
+                    target.textureDetached = false;
+                    target.generation++;
+                }
+                destroyed.accept(target, "display texture released");
             }
         });
         XposedBridge.hookAllConstructors(Surface.class, new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
-                if (param.args.length != 1 || !(param.args[0] instanceof SurfaceTexture texture)) return;
-                Target target = textures.get(texture);
-                if (target != null) surfaces.put((Surface) param.thisObject, target);
+                if (!param.hasThrowable() && param.args.length == 1
+                        && param.args[0] instanceof SurfaceTexture texture) {
+                    textureSurfaces.put((Surface) param.thisObject, new WeakReference<>(texture));
+                }
             }
         });
     }
 
-    Target get(Surface surface) { return surfaces.get(surface); }
+    Destination get(Surface surface) {
+        Target holder = surfaces.get(surface);
+        if (holder != null) return new Destination(holder, holder.generation, holder);
+        WeakReference<SurfaceTexture> reference = textureSurfaces.get(surface);
+        SurfaceTexture texture = reference == null ? null : reference.get();
+        if (texture == null) return null;
+        synchronized (textures) {
+            Target target = textures.get(texture);
+            return target == null ? null : new Destination(target, target.generation, texture);
+        }
+    }
+
+    private void registerTexture(TextureView video, SurfaceTexture texture) {
+        Target target = watch(video);
+        SurfaceTexture previous;
+        Target previousOwner;
+        synchronized (textures) {
+            previous = target.texture.get();
+            if (previous == texture) {
+                if (target.textureDetached) {
+                    target.textureDetached = false;
+                    Diagnostics.info("TextureView window reattached view=" + System.identityHashCode(video));
+                }
+                return;
+            }
+            if (previous != null) {
+                textures.remove(previous, target);
+                target.generation++;
+            }
+            target.texture = new WeakReference<>(texture);
+            target.textureDetached = false;
+            previousOwner = textures.put(texture, target);
+            if (previousOwner != null && previousOwner != target) {
+                previousOwner.texture.clear();
+                previousOwner.textureDetached = false;
+                previousOwner.generation++;
+            }
+        }
+        if (previous != null) destroyed.accept(target, "display texture replaced");
+        if (previousOwner != null && previousOwner != target) {
+            destroyed.accept(previousOwner, "display texture moved to another view");
+        }
+    }
 
     private void watchHolder(SurfaceView video) {
         if (views.containsKey(video)) return;
@@ -142,7 +225,10 @@ final class ViewTargets {
         if (holder == null) return;
         Target target = watch(video);
         Surface surface = holder.getSurface();
-        if (surface != null) surfaces.put(surface, target);
+        if (surface != null) {
+            target.holderSurface = new WeakReference<>(surface);
+            surfaces.put(surface, target);
+        }
         holder.addCallback(new SurfaceHolder.Callback() {
             @Override public void surfaceCreated(SurfaceHolder h) {
                 target.generation++;
@@ -155,17 +241,22 @@ final class ViewTargets {
 
             @Override public void surfaceDestroyed(SurfaceHolder h) {
                 Surface old = target.holderSurface.get();
-                if (old != null) {
-                    surfaces.remove(old);
-                    destroyed.accept(old);
-                }
+                if (old != null) surfaces.remove(old, target);
+                target.holderSurface.clear();
                 target.visible = false;
                 target.generation++;
+                destroyed.accept(target, "display SurfaceHolder destroyed");
             }
 
             private void register(SurfaceHolder h) {
                 Surface current = h.getSurface();
                 if (current == null) return;
+                Surface previous = target.holderSurface.get();
+                if (previous != null && previous != current) {
+                    surfaces.remove(previous, target);
+                    target.generation++;
+                    destroyed.accept(target, "display SurfaceHolder replaced");
+                }
                 target.holderSurface = new WeakReference<>(current);
                 surfaces.put(current, target);
                 target.update();
@@ -174,10 +265,13 @@ final class ViewTargets {
     }
 
     private Target watch(View video) {
-        Target old = views.get(video);
-        if (old != null) return old;
-        Target target = new Target(video, screenChanged);
-        views.put(video, target);
+        Target target;
+        synchronized (views) {
+            Target old = views.get(video);
+            if (old != null) return old;
+            target = new Target(video, screenChanged);
+            views.put(video, target);
+        }
         Runnable register = () -> {
             target.update();
             if (!observingDisplays) observeDisplays(video.getContext());

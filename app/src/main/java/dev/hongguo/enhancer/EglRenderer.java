@@ -26,6 +26,9 @@ import static android.opengl.EGL14.*;
 import static android.opengl.GLES30.*;
 
 final class EglRenderer {
+    private static final long WINDOW_RETRY_INTERVAL_MS = 50;
+    private static final long WINDOW_RETRY_TIMEOUT_MS = 250;
+
     interface Output {
         Resolution.Size screen();
         Resolution.Size source();
@@ -64,6 +67,8 @@ final class EglRenderer {
     private Resolution.Plan plan;
     private Resolution.Size screenUsed;
     private Resolution.Size requestedWindow;
+    private long retryWindowAt;
+    private long retryWindowUntil;
     private Resolution.Size reportedWindow;
     private List<Resolution.Size> reportedStages = List.of();
     private Resolution.Size surfaceLimit;
@@ -85,6 +90,11 @@ final class EglRenderer {
     private boolean optionsDirty;
     private final Runnable redrawForScreen = () -> {
         if (plan != null && destinationIsValid()) drawFrame(false);
+    };
+    private final Runnable retryWindow = () -> {
+        if (plan == null || !destinationIsValid()) return;
+        optionsDirty = true;
+        drawFrame(false);
     };
     private final Runnable checkFirstFrame = () -> {
         if (!firstFrame && !closed && !modelUnavailable) fail("播放器启动后，模块未收到首帧", null);
@@ -155,12 +165,7 @@ final class EglRenderer {
             boolean fallbackChanged = next.aiFallback() != settings.aiFallback();
             settings = next;
             if (!modeChanged && !geometryChanged && !fallbackChanged) return;
-            mode = next.mode();
-            lightGpu = false;
-            fallback = null;
-            aiProblems.clear();
-            modelUnavailable = false;
-            surfaceLimit = null;
+            resetRenderingMode();
             resetMetrics();
             optionsDirty = true;
             if (plan != null && destinationIsValid()) drawFrame(false);
@@ -169,6 +174,29 @@ final class EglRenderer {
 
     void resetPerformance() {
         handler.post(this::resetMetrics);
+    }
+
+    void resetPlayback() {
+        handler.post(() -> {
+            if (closed) return;
+            handler.removeCallbacks(checkFirstFrame);
+            handler.removeCallbacks(retryWindow);
+            retryWindowAt = retryWindowUntil = 0;
+            firstFrame = false;
+            lastTextureTimestamp = 0;
+            plan = null;
+            resetRenderingMode();
+            resetMetrics();
+        });
+    }
+
+    private void resetRenderingMode() {
+        mode = settings.mode();
+        lightGpu = false;
+        fallback = null;
+        aiProblems.clear();
+        modelUnavailable = false;
+        surfaceLimit = null;
     }
 
     private void resetMetrics() {
@@ -273,7 +301,7 @@ final class EglRenderer {
                     target = Resolution.limitToModel(plan.input(), target);
                 }
             }
-            ensureWindow(target, changedScreen);
+            if (!ensureWindow(target, changedScreen)) return;
             Resolution.Size actualWindow = actualWindow();
             GlPipeline.Result result;
             int scale = Resolution.modelScale(plan.input(), actualWindow);
@@ -283,7 +311,7 @@ final class EglRenderer {
             if (mode == Settings.AI && scale > Resolution.MAX_MODEL_SCALE) {
                 if (settings.aiFallback() == Settings.KEEP_MODEL) {
                     surfaceLimit = Resolution.limitToModel(plan.input(), actualWindow);
-                    ensureWindow(surfaceLimit, false);
+                    if (!ensureWindow(surfaceLimit, false)) return;
                     actualWindow = actualWindow();
                     scale = Resolution.modelScale(plan.input(), actualWindow);
                     if (scale > Resolution.MAX_MODEL_SCALE) {
@@ -365,11 +393,12 @@ final class EglRenderer {
         return result;
     }
 
-    private void ensureWindow(Resolution.Size size, boolean changedScreen) throws IOException {
-        if (size.equals(requestedWindow) && (!changedScreen
+    private boolean ensureWindow(Resolution.Size size, boolean changedScreen) throws IOException {
+        if (window != EGL_NO_SURFACE && size.equals(requestedWindow) && (!changedScreen
                 || (windowSize(EGL_WIDTH) == size.width() && windowSize(EGL_HEIGHT) == size.height()))) {
-            return;
+            return true;
         }
+        if (SystemClock.uptimeMillis() < retryWindowAt) return false;
         OutputWindow.load(apkPath);
         if (window != EGL_NO_SURFACE) {
             require(eglMakeCurrent(display, bootstrap, bootstrap, context), "eglMakeCurrent(resize)");
@@ -380,9 +409,26 @@ final class EglRenderer {
         if (result != 0) throw new IllegalStateException("Could not resize Surface: " + result);
         requestedWindow = size;
         window = eglCreateWindowSurface(display, eglConfig, destination, new int[]{EGL_NONE}, 0);
-        require(window != EGL_NO_SURFACE, "eglCreateWindowSurface");
+        if (window == EGL_NO_SURFACE) {
+            int error = eglGetError();
+            if (error == EGL_BAD_ALLOC && !firstFrame && destinationIsValid()) {
+                // The player can disconnect its previous producer after the setter returns.
+                long now = SystemClock.uptimeMillis();
+                if (retryWindowUntil == 0) retryWindowUntil = now + WINDOW_RETRY_TIMEOUT_MS;
+                if (now < retryWindowUntil) {
+                    retryWindowAt = now + WINDOW_RETRY_INTERVAL_MS;
+                    handler.removeCallbacks(retryWindow);
+                    handler.postAtTime(retryWindow, retryWindowAt);
+                    return false;
+                }
+            }
+            throw new IllegalStateException("eglCreateWindowSurface: EGL 0x" + Integer.toHexString(error));
+        }
+        retryWindowAt = retryWindowUntil = 0;
+        handler.removeCallbacks(retryWindow);
         require(eglMakeCurrent(display, window, window, context), "eglMakeCurrent(window)");
         if (pipeline == null) pipeline = new GlPipeline(apkPath);
+        return true;
     }
 
     private int windowSize(int key) {
@@ -477,28 +523,37 @@ final class EglRenderer {
     }
 
     private void fail(String reason, Throwable failure) {
-        if (closed) return;
+        if (!beginClose()) return;
         Diagnostics.warning(session + " " + reason, failure);
         // Release our producer on the original surface before restoring the player producer.
-        closed = true;
         dispose();
         output.failed(reason);
     }
 
     void close() {
-        if (closed) return;
-        closed = true;
+        if (!beginClose()) return;
         handler.removeCallbacksAndMessages(null);
         handler.post(this::dispose);
     }
 
+    private synchronized boolean beginClose() {
+        if (closed) return false;
+        closed = true;
+        return true;
+    }
+
     void afterClose(Runnable callback) {
         close();
+        whenClosed(callback);
+    }
+
+    void whenClosed(Runnable callback) {
         stopped.thenRun(callback);
     }
 
     private void dispose() {
         handler.removeCallbacks(checkFirstFrame);
+        handler.removeCallbacks(retryWindow);
         try {
             if (decoderSurface != null) decoderSurface.release();
             if (decoderTexture != null) decoderTexture.release();

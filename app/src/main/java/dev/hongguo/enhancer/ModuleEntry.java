@@ -14,6 +14,8 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
     static final String TAG = "HongguoSR";
     static final String ENGINE = "com.ss.ttvideoengine.TTVideoEngineImpl";
     static final String PLAYER = "com.ss.ttm.player.TTPlayer";
+    static final String VIDEO_SURFACE = "com.ss.texturerender.VideoSurface";
+    static final String VIDEO_SURFACE_TEXTURE = "com.ss.texturerender.VideoSurfaceTexture";
     private String apkPath;
 
     @Override public void initZygote(StartupParam param) {
@@ -26,8 +28,13 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
                 + BuildConfig.PROBE_ONLY + " sdk=" + android.os.Build.VERSION.SDK_INT);
         if (BuildConfig.PROBE_ONLY) {
             observe(app.classLoader, ENGINE, "setSurface", "setSurfaceSync", "setSurfaceHolder",
-                    "_doSetPlayerSurface", "_doSetPlayerSurfaceTimeOut", "_doSetSurface", "setDisplayVideoSize");
+                    "_doSetPlayerSurface", "_doSetPlayerSurfaceTimeOut", "_doSetSurfaceTimeOut",
+                    "_doExternalWindowUseSurface", "_doSetWindowClient", "setDisplayVideoSize");
             observe(app.classLoader, PLAYER, "setVideoSurface", "setVideoSurfaceTimeOut", "start");
+            observe(app.classLoader, VIDEO_SURFACE, "updateRenderSurface", "resetSurface", "release");
+            observe(app.classLoader, VIDEO_SURFACE_TEXTURE, "updateSurface", "resetSurface");
+            observe(app.classLoader, NativePlaybackWindow.CLASS_NAME, "bindPlayer", "onNewWindowAvailable",
+                    "onWindowDestroyed");
         } else if (apkPath != null) {
             new PlaybackHooks(app.classLoader, apkPath);
         }
@@ -47,7 +54,8 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
                     for (Object arg : param.args) {
                         if (arg instanceof Surface surface) {
                             line.append(" surface=").append(System.identityHashCode(surface))
-                                    .append('/').append(surface.isValid());
+                                    .append('/').append(surface.isValid())
+                                    .append('/').append(surface.getClass().getName());
                         } else if (arg instanceof SurfaceHolder holder) {
                             line.append(" holder surface=").append(System.identityHashCode(holder.getSurface()))
                                     .append(' ').append(holder.getSurfaceFrame().width()).append('×')

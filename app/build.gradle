@@ -11,8 +11,8 @@ android {
         applicationId 'dev.hongguo.enhancer'
         minSdk 28
         targetSdk 34
-        versionCode 6
-        versionName '0.1.5'
+        versionCode 14
+        versionName '0.1.13'
         buildConfigField 'boolean', 'PROBE_ONLY', 'false'
         ndk { abiFilters 'arm64-v8a' }
     }

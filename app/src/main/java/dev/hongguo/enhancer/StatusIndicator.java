@@ -13,6 +13,8 @@ import android.text.style.TypefaceSpan;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.WindowManager;
+import android.widget.PopupWindow;
 import android.widget.TextView;
 
 import java.lang.ref.WeakReference;
@@ -27,10 +29,17 @@ final class StatusIndicator {
     private static final WeakHashMap<ViewGroup, WeakReference<StatusIndicator>> OWNERS = new WeakHashMap<>();
     private final long id = NEXT_ID.incrementAndGet();
     private final WeakReference<View> anchor;
+    private final String session;
     private boolean detailed;
     private final Runnable expire = this::hide;
+    private final View.OnAttachStateChangeListener dismissOnDetach = new View.OnAttachStateChangeListener() {
+        @Override public void onViewAttachedToWindow(View view) {}
+        @Override public void onViewDetachedFromWindow(View view) { hide(); }
+    };
     private ViewGroup parent;
     private TextView badge;
+    private PopupWindow popup;
+    private boolean reportedWindowFailure;
     private Resolution.Size lastLoggedScreen;
     private Resolution.Size lastLoggedOutput;
     private VideoAlgorithm lastLoggedAlgorithm;
@@ -40,9 +49,10 @@ final class StatusIndicator {
     record Frame(Resolution.Size source, Resolution.Size screen, List<Resolution.Size> stages, Resolution.Size window,
                  VideoAlgorithm algorithm, FrameMetrics.Sample metrics) {}
 
-    StatusIndicator(View view, boolean detailed) {
+    StatusIndicator(View view, boolean detailed, String session) {
         anchor = new WeakReference<>(view);
         this.detailed = detailed;
+        this.session = session;
     }
 
     void frame(Frame frame) {
@@ -92,8 +102,9 @@ final class StatusIndicator {
 
     private void show(Frame frame, boolean refresh) {
         View view = anchor.get();
-        if (closed || view == null || !view.isShown() || view.getWindowVisibility() != View.VISIBLE
-                || !(view.getRootView() instanceof ViewGroup root)) {
+        if (closed || view == null || !view.isAttachedToWindow() || !view.isShown()
+                || view.getWindowVisibility() != View.VISIBLE || !(view.getRootView() instanceof ViewGroup root)
+                || root.getWindowToken() == null) {
             hide();
             return;
         }
@@ -120,6 +131,7 @@ final class StatusIndicator {
             hide();
             parent = root;
             OWNERS.put(root, new WeakReference<>(this));
+            root.addOnAttachStateChangeListener(dismissOnDetach);
         }
         if (refresh) {
             Diagnostics.activeAlgorithm(frame.algorithm());
@@ -131,29 +143,53 @@ final class StatusIndicator {
             removeBadge();
             return;
         }
-        if (badge == null) {
-            badge = create(view.getContext());
-            root.getOverlay().add(badge);
-        }
+        if (popup != null && !popup.isShowing()) removeBadge();
+        if (badge == null) badge = create(root.getContext());
         badge.setText(label);
-        int inset = dp(view.getContext(), 12);
+        int inset = dp(root.getContext(), 12);
         badge.measure(View.MeasureSpec.makeMeasureSpec(Math.max(1, visible.width() - 2 * inset), View.MeasureSpec.AT_MOST),
                 View.MeasureSpec.makeMeasureSpec(Math.max(1, visible.height() - inset), View.MeasureSpec.AT_MOST));
         int width = badge.getMeasuredWidth();
         int height = badge.getMeasuredHeight();
         int right = Math.max(visible.left + width, visible.right - inset);
         int top = Math.min(visible.bottom - height, visible.top + inset);
-        badge.layout(right - width, top, right, top + height);
-        root.invalidate();
+        if (!showPopup(root, right - width, top, width, height)) {
+            hide();
+            return;
+        }
 
         if (frame.window() != null && (!frame.screen().equals(lastLoggedScreen)
                 || !frame.window().equals(lastLoggedOutput) || frame.algorithm() != lastLoggedAlgorithm)) {
             lastLoggedScreen = frame.screen();
             lastLoggedOutput = frame.window();
             lastLoggedAlgorithm = frame.algorithm();
-            Diagnostics.info("status screen=" + lastLoggedScreen + " displayedWidth="
+            Diagnostics.info(session + " status screen=" + lastLoggedScreen + " displayedWidth="
                     + lastLoggedOutput.width() + " displayedHeight=" + lastLoggedOutput.height()
-                    + " algorithm=" + lastLoggedAlgorithm);
+                    + " algorithm=" + lastLoggedAlgorithm + " badge=window");
+        }
+    }
+
+    private boolean showPopup(ViewGroup root, int x, int y, int width, int height) {
+        try {
+            if (popup != null && popup.isShowing()) {
+                popup.update(x, y, width, height);
+            } else {
+                // SurfaceView can be composited above the Activity's ordinary view tree.
+                popup = new PopupWindow(badge, width, height, false);
+                popup.setTouchable(false);
+                popup.setInputMethodMode(PopupWindow.INPUT_METHOD_NOT_NEEDED);
+                popup.setAnimationStyle(0);
+                popup.setWindowLayoutType(WindowManager.LayoutParams.TYPE_APPLICATION_SUB_PANEL);
+                popup.showAtLocation(root, Gravity.TOP | Gravity.LEFT, x, y);
+            }
+            return true;
+        } catch (WindowManager.BadTokenException | WindowManager.InvalidDisplayException
+                | IllegalArgumentException | IllegalStateException unavailable) {
+            if (!reportedWindowFailure) {
+                reportedWindowFailure = true;
+                Diagnostics.warning(session + " status window unavailable", unavailable);
+            }
+            return false;
         }
     }
 
@@ -184,6 +220,7 @@ final class StatusIndicator {
     private void hide() {
         removeBadge();
         if (parent != null) {
+            parent.removeOnAttachStateChangeListener(dismissOnDetach);
             WeakReference<StatusIndicator> reference = OWNERS.get(parent);
             if (reference != null && reference.get() == this) OWNERS.remove(parent);
         }
@@ -191,7 +228,14 @@ final class StatusIndicator {
     }
 
     private void removeBadge() {
-        if (parent != null && badge != null) parent.getOverlay().remove(badge);
+        if (popup != null) {
+            try {
+                popup.dismiss();
+            } catch (IllegalArgumentException detached) {
+                // Android may already have removed the sub-window with its owner.
+            }
+            popup = null;
+        }
         badge = null;
     }
 
