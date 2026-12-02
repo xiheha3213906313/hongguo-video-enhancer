@@ -17,8 +17,12 @@ public final class Resolution {
     public record Plan(Size source, Size input, Size output) {}
     static final int MAX_MODEL_SCALE = 4;
 
+    static boolean needsUpscale(Size input, Size output) {
+        return output.width() > input.width() || output.height() > input.height();
+    }
+
     static int modelScale(Size input, Size output) {
-        if (output.width() <= input.width() && output.height() <= input.height()) return 1;
+        if (!needsUpscale(input, output)) return 1;
         for (int scale = 2; scale <= MAX_MODEL_SCALE; scale++) {
             if (output.width() <= (long) input.width() * scale
                     && output.height() <= (long) input.height() * scale) return scale;

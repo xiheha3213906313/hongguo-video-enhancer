@@ -3,22 +3,29 @@ package dev.hongguo.enhancer;
 import android.app.Activity;
 import android.content.Context;
 import android.content.ContextWrapper;
+import android.graphics.Matrix;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.graphics.SurfaceTexture;
 import android.hardware.display.DisplayManager;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.DisplayMetrics;
+import android.util.TypedValue;
 import android.view.Display;
 import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.TextureView;
 import android.view.View;
+import android.view.ViewTreeObserver;
 import android.view.Window;
+import android.view.WindowInsets;
 
 import java.lang.ref.WeakReference;
 import java.util.Collections;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.function.BiConsumer;
@@ -34,10 +41,22 @@ final class ViewTargets {
         volatile boolean secure;
         volatile boolean visible;
         volatile Resolution.Size screen;
+        volatile StatusIndicator.Layout statusLayout;
         volatile int generation;
         private volatile WeakReference<Surface> holderSurface = new WeakReference<>(null);
         private WeakReference<SurfaceTexture> texture = new WeakReference<>(null);
         private boolean textureDetached;
+        private ViewTreeObserver statusObserver;
+        private final Rect visibleArea = new Rect();
+        private final Rect safeArea = new Rect();
+        private final RectF surfaceArea = new RectF();
+        private final Matrix statusTransform = new Matrix();
+        private final float[] transformValues = new float[9];
+        private final int[] rootLocation = new int[2];
+        private final ViewTreeObserver.OnPreDrawListener observeStatus = () -> {
+            if (updateStatusLayout()) changed.accept(this);
+            return true;
+        };
 
         Target(View view) {
             this.view = new WeakReference<>(view);
@@ -51,13 +70,68 @@ final class ViewTargets {
             Resolution.Size next = displaySize(video);
             boolean displayChanged = next != null && !next.equals(screen);
             if (displayChanged) screen = next;
-            Rect area = new Rect();
-            visible = video.isShown() && video.getGlobalVisibleRect(area)
-                    && area.width() > 0 && area.height() > 0;
+            boolean layoutChanged = updateStatusLayout();
             Activity host = activity();
             boolean hostChanged = host != lastHost.get();
             if (hostChanged) lastHost = new WeakReference<>(host);
-            if (displayChanged || hostChanged) changed.accept(this);
+            if (displayChanged || hostChanged || layoutChanged) changed.accept(this);
+        }
+
+        private boolean updateStatusLayout() {
+            View video = view();
+            visible = video != null && video.isAttachedToWindow() && video.isShown()
+                    && video.getGlobalVisibleRect(visibleArea) && !visibleArea.isEmpty();
+            if (!visible) return false;
+            int width = video.getWidth();
+            int height = video.getHeight();
+            if (width <= 0 || height <= 0) return false;
+
+            View root = video.getRootView();
+            root.getWindowVisibleDisplayFrame(safeArea);
+            root.getLocationOnScreen(rootLocation);
+            safeArea.offset(-rootLocation[0], -rootLocation[1]);
+            WindowInsets insets = root.getRootWindowInsets();
+            if (insets != null) safeArea.top = Math.max(safeArea.top, insets.getSystemWindowInsetTop());
+            visibleArea.intersect(safeArea);
+
+            statusTransform.reset();
+            if (video instanceof TextureView texture) texture.getTransform(statusTransform);
+            for (View child = video; child != root; ) {
+                View parent = parentOf(child);
+                if (parent == null) break;
+                statusTransform.postConcat(child.getMatrix());
+                statusTransform.postTranslate(child.getLeft() - parent.getScrollX(), child.getTop() - parent.getScrollY());
+                child = parent;
+            }
+            if (video instanceof SurfaceView) {
+                // SurfaceView fits the entire buffer to its transformed bounds, independently on each axis.
+                surfaceArea.set(0, 0, width, height);
+                statusTransform.mapRect(surfaceArea);
+                statusTransform.setScale(surfaceArea.width() / width, surfaceArea.height() / height);
+                statusTransform.postTranslate(surfaceArea.left, surfaceArea.top);
+            }
+            statusTransform.preScale(width, height);
+            statusTransform.getValues(transformValues);
+            DisplayMetrics metrics = video.getResources().getDisplayMetrics();
+            StatusIndicator.Layout next = new StatusIndicator.Layout(
+                    transformValues[Matrix.MSCALE_X], transformValues[Matrix.MSKEW_X], transformValues[Matrix.MTRANS_X],
+                    transformValues[Matrix.MSKEW_Y], transformValues[Matrix.MSCALE_Y], transformValues[Matrix.MTRANS_Y],
+                    visibleArea.left, visibleArea.top, visibleArea.right, visibleArea.bottom,
+                    metrics.density, TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 11, metrics),
+                    TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 12, metrics));
+            if (Objects.equals(next, statusLayout)) return false;
+            statusLayout = next;
+            return true;
+        }
+
+        private void observeStatus(View video) {
+            statusObserver = video.getViewTreeObserver();
+            statusObserver.addOnPreDrawListener(observeStatus);
+        }
+
+        private void stopObservingStatus() {
+            if (statusObserver != null && statusObserver.isAlive()) statusObserver.removeOnPreDrawListener(observeStatus);
+            statusObserver = null;
         }
 
         Activity activity() {
@@ -312,10 +386,15 @@ final class ViewTargets {
         Runnable register = () -> {
             target.update();
             if (!observingDisplays) observeDisplays(video.getContext());
+            if (video.isAttachedToWindow()) target.observeStatus(video);
             video.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> target.update());
             video.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
-                @Override public void onViewAttachedToWindow(View view) { target.update(); }
+                @Override public void onViewAttachedToWindow(View view) {
+                    target.observeStatus(view);
+                    target.update();
+                }
                 @Override public void onViewDetachedFromWindow(View view) {
+                    target.stopObservingStatus();
                     target.visible = false;
                     target.lastHost.clear();
                 }

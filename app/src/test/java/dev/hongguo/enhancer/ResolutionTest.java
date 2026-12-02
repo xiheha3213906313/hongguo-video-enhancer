@@ -4,6 +4,8 @@ import java.util.List;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static dev.hongguo.enhancer.Resolution.plan;
 
 public final class ResolutionTest {
@@ -45,6 +47,13 @@ public final class ResolutionTest {
         var sizing = plan(size(1440, 2560), 1440, 1080, PORTRAIT);
         assertEquals(size(1440, 2560), sizing.input());
         assertEquals(size(1080, 1920), sizing.output());
+    }
+
+    @Test public void sourceAlreadyCoversWindowEvenWhenProcessingInputIsCapped() {
+        var sizing = plan(size(1080, 1920), 720, 1080, PORTRAIT);
+        assertTrue(Resolution.needsUpscale(sizing.input(), sizing.output()));
+        assertFalse(Resolution.needsUpscale(sizing.source(), sizing.output()));
+        assertTrue(Resolution.needsUpscale(sizing.source(), size(1081, 1920)));
     }
 
     @Test public void modelScaleIsTheSmallestFactorCoveringBothWindowAxes() {

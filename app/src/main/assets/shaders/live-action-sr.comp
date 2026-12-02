@@ -1,0 +1,67 @@
+#version 310 es
+precision highp float;
+precision highp int;
+
+layout(local_size_x = 8, local_size_y = 4) in;
+layout(rgba16f, binding = 0) writeonly uniform highp image2DArray outputFeatures;
+layout(std430, binding = 0) readonly buffer ModelWeights {
+    vec4 weights[];
+};
+
+#ifdef FIRST_LAYER
+layout(binding = 0) uniform highp sampler2D sourcePicture;
+#else
+layout(binding = 0) uniform highp sampler2DArray inputFeatures;
+uniform int inputGroups;
+#endif
+uniform int weightOffset;
+uniform ivec2 frameSize;
+
+const int pixelsPerInvocation = 4;
+
+void main() {
+    ivec2 start = ivec2(gl_GlobalInvocationID.xy) * ivec2(pixelsPerInvocation, 1);
+    if (any(greaterThanEqual(start, frameSize))) return;
+    int group = int(gl_GlobalInvocationID.z);
+#ifdef FIRST_LAYER
+    int weightIndex = weightOffset + group * 10;
+#else
+    int weightIndex = weightOffset + group * (1 + 36 * inputGroups);
+#endif
+    vec4 result[pixelsPerInvocation];
+    for (int pixel = 0; pixel < pixelsPerInvocation; ++pixel) result[pixel] = weights[weightIndex];
+    ++weightIndex;
+
+    for (int tap = 0; tap < 9; ++tap) {
+        // Weight rows are top-down. OpenGL texture rows run bottom-up.
+        ivec2 neighbor = start + ivec2(tap % 3 - 1, 1 - tap / 3);
+        neighbor.y = clamp(neighbor.y, 0, frameSize.y - 1);
+#ifdef FIRST_LAYER
+        const vec3 bt709 = vec3(0.2126, 0.7152, 0.0722);
+        vec4 kernel = weights[weightIndex++];
+        for (int pixel = 0; pixel < pixelsPerInvocation; ++pixel) {
+            int x = clamp(neighbor.x + pixel, 0, frameSize.x - 1);
+            vec3 rgb = texelFetch(sourcePicture, ivec2(x, neighbor.y), 0).rgb;
+            result[pixel] += dot(rgb, bt709) * kernel;
+        }
+#else
+        for (int channels = 0; channels < inputGroups; ++channels) {
+            mat4 kernel = mat4(weights[weightIndex], weights[weightIndex + 1],
+                    weights[weightIndex + 2], weights[weightIndex + 3]);
+            weightIndex += 4;
+            for (int pixel = 0; pixel < pixelsPerInvocation; ++pixel) {
+                int x = clamp(neighbor.x + pixel, 0, frameSize.x - 1);
+                result[pixel] += kernel * texelFetch(inputFeatures, ivec3(x, neighbor.y, channels), 0);
+            }
+        }
+#endif
+    }
+
+    for (int pixel = 0; pixel < pixelsPerInvocation && start.x + pixel < frameSize.x; ++pixel) {
+        vec4 value = result[pixel];
+#ifndef FINAL_LAYER
+        value = max(value, 0.0);
+#endif
+        imageStore(outputFeatures, ivec3(start.x + pixel, start.y, group), value);
+    }
+}

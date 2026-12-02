@@ -1,14 +1,15 @@
 package dev.hongguo.enhancer;
 
 import android.opengl.GLES11Ext;
+import java.io.DataInputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.zip.ZipFile;
 
 import static android.opengl.GLES30.*;
+import static android.opengl.GLES31.GL_COMPUTE_SHADER;
 
 final class GlPipeline implements AutoCloseable {
     static final int EXTERNAL = GLES11Ext.GL_TEXTURE_EXTERNAL_OES;
@@ -35,8 +36,10 @@ final class GlPipeline implements AutoCloseable {
     private final int presentProgram;
     private final int easuProgram;
     private final int rcasProgram;
-    private Fsrcnnx ai;
-    private FsrcnnSmall smallAi;
+    private Fsrcnnx fsrcnnx;
+    private FsrcnnSmall fsrcnnSmall;
+    private LiveActionSr liveActionSr;
+    private StatusIndicator statusIndicator;
 
     GlPipeline(String apkPath) throws IOException {
         this.apkPath = apkPath;
@@ -58,39 +61,84 @@ final class GlPipeline implements AutoCloseable {
         Resolution.Size source = plan.source();
         Resolution.Size input = plan.input();
         Texture result = acquire(input.width(), input.height(), GL_RGBA8);
-        begin(sourceProgram, result, result.width(), result.height());
-        bind(sourceProgram, "picture", 0, EXTERNAL, oes);
-        glUniformMatrix4fv(glGetUniformLocation(sourceProgram, "transform"), 1, false, matrix, 0);
+        beginDecoderDraw(oes, matrix, result, result.width(), result.height());
         lowPass(sourceProgram, source.width(), source.height(), result.width(), result.height());
         draw();
         return result;
     }
 
-    Result renderAi(Texture input, int scale) throws IOException {
+    void presentOriginal(int oes, float[] matrix, int width, int height) {
+        presentDecoded(oes, matrix, width, height, width, height);
+    }
+
+    void presentDecoded(int oes, float[] matrix, Resolution.Size source, Resolution.Size output) {
+        presentDecoded(oes, matrix, source.width(), source.height(), output.width(), output.height());
+    }
+
+    private void presentDecoded(int oes, float[] matrix, int sourceWidth, int sourceHeight, int width, int height) {
+        beginDecoderDraw(oes, matrix, null, width, height);
+        lowPass(sourceProgram, sourceWidth, sourceHeight, width, height);
+        draw();
+        check("drawing the original frame");
+    }
+
+    private void beginDecoderDraw(int oes, float[] matrix, Texture target, int width, int height) {
+        begin(sourceProgram, target, width, height);
+        bind(sourceProgram, "picture", 0, EXTERNAL, oes);
+        glUniformMatrix4fv(glGetUniformLocation(sourceProgram, "transform"), 1, false, matrix, 0);
+    }
+
+    Result renderFsrcnn(Texture input, int scale) throws IOException {
         if (scale == 1) return new Result(input, VideoAlgorithm.IDENTITY, List.of());
         checkSize(Math.multiplyExact(input.width(), scale), Math.multiplyExact(input.height(), scale));
-        loadAi(scale);
+        loadFsrcnn(scale);
         if (scale == 2) {
-            Texture result = ai.render(input);
+            Texture result = fsrcnnx.render(input);
             return new Result(result, VideoAlgorithm.FSRCNNX, List.of(result.size()));
         }
-        Texture result = smallAi.render(input, scale);
+        Texture result = fsrcnnSmall.render(input, scale);
         VideoAlgorithm algorithm = scale == 3 ? VideoAlgorithm.FSRCNN_3X : VideoAlgorithm.FSRCNN_4X;
         return new Result(result, algorithm, List.of(result.size()));
     }
 
-    private void loadAi(int scale) throws IOException {
+    private void loadFsrcnn(int scale) throws IOException {
         int programCount = programs.size();
         try {
-            if (scale == 2 && ai == null) ai = new Fsrcnnx(this);
-            if (scale > 2 && smallAi == null) smallAi = new FsrcnnSmall(this);
+            if (scale == 2 && fsrcnnx == null) fsrcnnx = new Fsrcnnx(this);
+            if (scale > 2 && fsrcnnSmall == null) fsrcnnSmall = new FsrcnnSmall(this);
         } catch (IOException | RuntimeException failure) {
-            while (programs.size() > programCount) glDeleteProgram(programs.remove(programs.size() - 1));
+            discardProgramsFrom(programCount);
             throw failure;
         }
     }
 
-    Result renderGpu(Texture image, Resolution.Size target, boolean lightGpu) {
+    Result renderLiveAction(Texture input, UpscaleModel model, Resolution.Size target) throws IOException {
+        if (liveActionSr == null) {
+            int programCount = programs.size();
+            try {
+                liveActionSr = new LiveActionSr(this);
+            } catch (IOException | RuntimeException failure) {
+                discardProgramsFrom(programCount);
+                throw failure;
+            }
+        }
+        boolean quality = model == UpscaleModel.LIVE_ACTION_QUALITY;
+        Texture image = liveActionSr.render(input, quality);
+        if (!Resolution.needsUpscale(image.size(), target)) {
+            VideoAlgorithm algorithm = quality ? VideoAlgorithm.LIVE_ACTION_QUALITY : VideoAlgorithm.LIVE_ACTION_BALANCED;
+            return new Result(image, algorithm, List.of(image.size()));
+        }
+        Resolution.Size upscaleTarget = new Resolution.Size(Math.max(target.width(), image.width()),
+                Math.max(target.height(), image.height()));
+        Result finished = renderFsr(image, upscaleTarget, true);
+        List<Resolution.Size> stages = new ArrayList<>(finished.stages().size() + 1);
+        stages.add(image.size());
+        stages.addAll(finished.stages());
+        VideoAlgorithm algorithm = quality ? VideoAlgorithm.LIVE_ACTION_QUALITY_EASU : VideoAlgorithm.LIVE_ACTION_BALANCED_EASU;
+        return new Result(finished.texture(), algorithm, List.copyOf(stages));
+    }
+
+    Result renderFsr(Texture image, Resolution.Size target, boolean lightFsr) {
         VideoAlgorithm algorithm = VideoAlgorithm.IDENTITY;
         List<Resolution.Size> stages = new ArrayList<>();
         if (target.width() < image.width() || target.height() < image.height()) {
@@ -98,7 +146,7 @@ final class GlPipeline implements AutoCloseable {
             return new Result(output, VideoAlgorithm.RESIZE, List.of(output.size()));
         }
         while (target.width() > image.width() || target.height() > image.height()) {
-            boolean useSimpleFinish = lightGpu && (target.width() > 2L * image.width()
+            boolean useSimpleFinish = lightFsr && (target.width() > 2L * image.width()
                     || target.height() > 2L * image.height());
             image = resize(image, Math.min(target.width(), 2 * image.width()),
                     Math.min(target.height(), 2 * image.height()), easuProgram);
@@ -110,7 +158,7 @@ final class GlPipeline implements AutoCloseable {
                 return new Result(output, algorithm, List.copyOf(stages));
             }
         }
-        if (!lightGpu) {
+        if (!lightFsr) {
             image = resize(image, target.width(), target.height(), rcasProgram);
             algorithm = algorithm == VideoAlgorithm.EASU ? VideoAlgorithm.FSR : VideoAlgorithm.RCAS;
         }
@@ -136,7 +184,14 @@ final class GlPipeline implements AutoCloseable {
         check("drawing to the player surface");
     }
 
+    void presentStatus(VideoAlgorithm algorithm, Resolution.Size source, List<Resolution.Size> stages,
+            Resolution.Size window, FrameMetrics.Sample metrics, StatusIndicator.Layout layout, boolean detailed) {
+        if (statusIndicator == null) statusIndicator = new StatusIndicator(program(StatusIndicator.FRAGMENT));
+        statusIndicator.draw(algorithm, source, stages, window, metrics, layout, detailed);
+    }
+
     void resetTextures() {
+        if (liveActionSr != null) liveActionSr.releaseFeatures();
         for (Texture texture : allocated) {
             glDeleteFramebuffers(1, new int[]{texture.framebuffer()}, 0);
             glDeleteTextures(1, new int[]{texture.id()}, 0);
@@ -226,8 +281,12 @@ final class GlPipeline implements AutoCloseable {
         try (ZipFile apk = new ZipFile(apkPath)) {
             var entry = apk.getEntry("assets/" + name);
             if (entry == null) throw new IOException("Missing asset: " + name);
-            try (InputStream in = apk.getInputStream(entry)) {
-                return in.readAllBytes();
+            long size = entry.getSize();
+            if (size < 0 || size > Integer.MAX_VALUE) throw new IOException("Invalid asset size: " + name);
+            try (DataInputStream in = new DataInputStream(apk.getInputStream(entry))) {
+                byte[] bytes = new byte[(int) size];
+                in.readFully(bytes);
+                return bytes;
             }
         }
     }
@@ -235,12 +294,28 @@ final class GlPipeline implements AutoCloseable {
     int program(String fragment) {
         int vert = compile(GL_VERTEX_SHADER, VERTEX);
         int frag = 0;
-        int result = 0;
         try {
             frag = compile(GL_FRAGMENT_SHADER, fragment);
-            result = glCreateProgram();
-            glAttachShader(result, vert);
-            glAttachShader(result, frag);
+            return linkProgram(vert, frag);
+        } finally {
+            glDeleteShader(vert);
+            if (frag != 0) glDeleteShader(frag);
+        }
+    }
+
+    int computeProgram(String source) {
+        int shader = compile(GL_COMPUTE_SHADER, source);
+        try {
+            return linkProgram(shader);
+        } finally {
+            glDeleteShader(shader);
+        }
+    }
+
+    private int linkProgram(int... shaders) {
+        int result = glCreateProgram();
+        try {
+            for (int shader : shaders) glAttachShader(result, shader);
             glLinkProgram(result);
             int[] status = new int[1];
             glGetProgramiv(result, GL_LINK_STATUS, status, 0);
@@ -250,10 +325,11 @@ final class GlPipeline implements AutoCloseable {
         } catch (RuntimeException failure) {
             if (result != 0) glDeleteProgram(result);
             throw failure;
-        } finally {
-            glDeleteShader(vert);
-            if (frag != 0) glDeleteShader(frag);
         }
+    }
+
+    private void discardProgramsFrom(int index) {
+        while (programs.size() > index) glDeleteProgram(programs.remove(programs.size() - 1));
     }
 
     private static int compile(int type, String text) {
@@ -277,9 +353,10 @@ final class GlPipeline implements AutoCloseable {
     }
 
     @Override public void close() {
-        if (smallAi != null) smallAi.close();
+        if (statusIndicator != null) statusIndicator.close();
+        if (fsrcnnSmall != null) fsrcnnSmall.close();
         resetTextures();
-        for (int program : programs) glDeleteProgram(program);
-        programs.clear();
+        if (liveActionSr != null) liveActionSr.close();
+        discardProgramsFrom(0);
     }
 }

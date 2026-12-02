@@ -4,36 +4,39 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
 
-record Settings(int mode, int input, int output, boolean detailed, int aiFallback) {
+record Settings(UpscaleModel model, int input, int output, boolean detailed, int fsrcnnFallback) {
     static final String TARGET = "com.phoenix.read";
     static final String PREFS = "video";
     static final Uri URI = Uri.parse("content://dev.hongguo.enhancer.settings/options");
     static final Uri ACTIVE_URI = Uri.withAppendedPath(URI, "active");
-    static final int ORIGINAL = 0;
-    static final int GPU = 1;
-    static final int AI = 2;
     static final int KEEP_MODEL = 0;
     static final int FALLBACK_FSR = 1;
     static final int FALLBACK_ORIGINAL = 2;
-    static final String AI_FALLBACK = "aiFallback";
-    static final Settings DEFAULT = new Settings(GPU, 720, 1080, false, KEEP_MODEL);
+    // These keys are shared with existing installs and with the injected process.
+    static final String MODEL_KEY = "mode";
+    static final String FSRCNN_FALLBACK_KEY = "aiFallback";
+    static final Settings DEFAULT = new Settings(UpscaleModel.FSR_1, 720, 1080, false, KEEP_MODEL);
 
-    static Settings validated(int mode, int input, int output, boolean detailed, int aiFallback) {
-        if (mode < ORIGINAL || mode > AI) mode = DEFAULT.mode();
+    static Settings validated(int model, int input, int output, boolean detailed, int fsrcnnFallback) {
         if (input < 540) input = DEFAULT.input();
         if (output != 0 && output != 1080 && output != 1440 && output != 2160) {
             output = DEFAULT.output();
         }
-        if (aiFallback < KEEP_MODEL || aiFallback > FALLBACK_ORIGINAL) aiFallback = KEEP_MODEL;
-        return new Settings(mode, input, output, detailed, aiFallback);
+        if (fsrcnnFallback < KEEP_MODEL || fsrcnnFallback > FALLBACK_ORIGINAL) fsrcnnFallback = KEEP_MODEL;
+        return new Settings(UpscaleModel.fromStoredValue(model), input, output, detailed, fsrcnnFallback);
     }
 
     static Settings read(SharedPreferences preferences) {
-        return validated(preferences.getInt("mode", DEFAULT.mode()),
+        return validated(preferences.getInt(MODEL_KEY, DEFAULT.model().storedValue),
                 preferences.getInt("input", DEFAULT.input()),
                 preferences.getInt("output", DEFAULT.output()),
                 preferences.getBoolean("detailed", false),
-                preferences.getInt(AI_FALLBACK, preferences.contains("mode") ? FALLBACK_FSR : KEEP_MODEL));
+                preferences.getInt(FSRCNN_FALLBACK_KEY,
+                        preferences.contains(MODEL_KEY) ? FALLBACK_FSR : KEEP_MODEL));
+    }
+
+    Settings withModel(UpscaleModel selected) {
+        return model == selected ? this : new Settings(selected, input, output, detailed, fsrcnnFallback);
     }
 
     @SuppressWarnings("deprecation")
@@ -46,8 +49,9 @@ record Settings(int mode, int input, int output, boolean detailed, int aiFallbac
     }
 
     void save(Context context) {
-        preferences(context).edit().putInt("mode", mode).putInt("input", input)
-                .putInt("output", output).putBoolean("detailed", detailed).putInt(AI_FALLBACK, aiFallback).apply();
+        preferences(context).edit().putInt(MODEL_KEY, model.storedValue).putInt("input", input)
+                .putInt("output", output).putBoolean("detailed", detailed)
+                .putInt(FSRCNN_FALLBACK_KEY, fsrcnnFallback).apply();
         context.getContentResolver().notifyChange(URI, null, 0);
     }
 }

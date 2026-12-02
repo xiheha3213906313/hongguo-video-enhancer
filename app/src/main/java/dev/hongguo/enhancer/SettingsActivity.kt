@@ -157,19 +157,19 @@ class SettingsActivity : ComponentActivity() {
                     )
 
                     Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(0.dp)) {
-                        val mode = settings.mode()
+                        val model = settings.model()
                         val input = settings.input()
                         val outputIndex = OUTPUTS.indexOf(settings.output())
                         val statusIndex = if (settings.detailed()) 1 else 0
-                        val fallback = settings.aiFallback()
+                        val fallback = settings.fsrcnnFallback()
                         val algorithm = activeAlgorithm
                         OptionRow(
-                            title = "增强模式",
-                            value = MODES[mode],
-                            items = MODES,
-                            selected = mode,
-                            status = algorithm?.let { "运行中 · $it" },
-                        ) { updateSettings(mode = it) }
+                            title = "超分模型",
+                            value = model.label,
+                            items = MODEL_LABELS,
+                            selected = MODELS.indexOf(model),
+                            status = algorithm?.let { "最近处理记录 · $it" },
+                        ) { updateSettings(model = MODELS[it]) }
                         SettingsDivider()
                         OptionRow(
                             title = "输入下采样",
@@ -185,7 +185,7 @@ class SettingsActivity : ComponentActivity() {
                         }
                         SettingsDivider()
                         OptionRow("超分遇到问题时", FALLBACK_LABELS[fallback], FALLBACK_LABELS, fallback) {
-                            updateSettings(aiFallback = it)
+                            updateSettings(fsrcnnFallback = it)
                         }
                         SettingsDivider()
                         OptionRow("状态指示器", STATUS_LABELS[statusIndex], STATUS_LABELS, statusIndex) {
@@ -312,13 +312,13 @@ class SettingsActivity : ComponentActivity() {
     }
 
     private fun updateSettings(
-        mode: Int = settings.mode(),
+        model: UpscaleModel = settings.model(),
         input: Int = settings.input(),
         output: Int = settings.output(),
         detailed: Boolean = settings.detailed(),
-        aiFallback: Int = settings.aiFallback(),
+        fsrcnnFallback: Int = settings.fsrcnnFallback(),
     ) {
-        val next = Settings(mode, input, output, detailed, aiFallback)
+        val next = Settings(model, input, output, detailed, fsrcnnFallback)
         if (next == settings) return
         settings = next
         next.save(this)
@@ -327,7 +327,8 @@ class SettingsActivity : ComponentActivity() {
     private companion object {
         val INPUTS = listOf(540, 720, 1080)
         val OUTPUTS = listOf(1080, 1440, 2160, 0)
-        val MODES = listOf("原画", "AMD FSR 1（EASU + RCAS）", "FSRCNN")
+        val MODELS = UpscaleModel.values().toList()
+        val MODEL_LABELS = MODELS.map { it.label }
         val FALLBACK_LABELS = listOf("保持当前模型", "FSR 1", "原画")
         val INPUT_LABELS = listOf("540p", "720p", "1080p", "自定义")
         val OUTPUT_LABELS = listOf("1080p", "1440p", "2160p", "屏幕上限")

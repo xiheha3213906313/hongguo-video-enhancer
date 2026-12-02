@@ -5,6 +5,7 @@ import android.app.AndroidAppHelper;
 import android.app.Application;
 import android.database.ContentObserver;
 import android.database.Cursor;
+import android.graphics.Rect;
 import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaCrypto;
@@ -62,10 +63,13 @@ final class PlaybackHooks {
     private final ThreadLocal<Engine> bindingEngine = new ThreadLocal<>();
     private final ThreadLocal<Boolean> restoring = new ThreadLocal<>();
     private final ViewTargets targets;
+    private final PlaybackComparison comparison;
     private final Class<?> textureSurfaceClass;
     private final NativePlaybackWindow nativeWindow;
     private final String apkPath;
     private XSharedPreferences legacySettings;
+    private UpscaleModel comparisonModel;
+    private Settings savedSettings;
     private volatile Settings latest;
     private boolean observingSettings;
     private boolean observingActivities;
@@ -94,6 +98,9 @@ final class PlaybackHooks {
     PlaybackHooks(ClassLoader loader, String apkPath) {
         this.apkPath = apkPath;
         targets = new ViewTargets(this::viewSecured, this::surfaceDestroyed, this::targetChanged);
+        comparison = BuildConfig.DEBUG && "debug".equals(BuildConfig.BUILD_TYPE)
+                ? new PlaybackComparison(this::comparisonVideo, () -> latest.model(), this::selectComparisonModel)
+                : null;
         Class<?> engine = XposedHelpers.findClassIfExists(ModuleEntry.ENGINE, loader);
         Class<?> player = XposedHelpers.findClassIfExists(ModuleEntry.PLAYER, loader);
         textureSurfaceClass = XposedHelpers.findClassIfExists(ModuleEntry.VIDEO_SURFACE, loader);
@@ -484,7 +491,7 @@ final class PlaybackHooks {
                 return;
             }
             if (old.awaitingHost) old.owner.post(old::applyLatest);
-            if (old.blockedMode < 0) return;
+            if (old.blockedModel == null) return;
         }
         if (old != null || (!textureOutput && (textureInput != null
                 || playerTextureInputs.containsKey(param.thisObject) || playerWindows.containsKey(param.thisObject)))) {
@@ -495,10 +502,10 @@ final class PlaybackHooks {
         Session candidate = eligibleSession(outputOwner, param.thisObject, param.method, param.args, original, source, path);
         if (candidate == null) return;
         Settings prefs = candidate.applied;
-        if (!candidate.awaitingHost && prefs.mode() != Settings.ORIGINAL) {
+        if (!candidate.awaitingHost && usesRenderer(prefs)) {
             Render next = candidate.prepareRender(prefs);
             if (next != null) param.args[0] = next.input;
-            else candidate.blockedMode = prefs.mode();
+            else candidate.blockedModel = prefs.model();
         }
         param.setObjectExtra(SWAP, new Swap(old, candidate, original));
         if (candidate.render == null) {
@@ -558,7 +565,7 @@ final class PlaybackHooks {
         Session next = swap.replacement();
         if (!success && next != null && next.render != null) {
             next.detach(next.render);
-            next.blockedMode = next.applied.mode();
+            next.blockedModel = next.applied.model();
             Object[] args = param.args.clone();
             args[0] = swap.original();
             param.setObjectExtra("hongguo.original.output", outputs.put(next.target, next));
@@ -646,15 +653,21 @@ final class PlaybackHooks {
                 refreshSettings(app);
                 targets.refreshTargets();
                 resetVisiblePerformance(activity, true);
+                if (comparison != null) comparison.resume(activity);
             }
 
             @Override public void onActivityStopped(Activity activity) {
                 resetVisiblePerformance(activity, false);
             }
 
-            @Override public void onActivityDestroyed(Activity activity) { targets.activityDestroyed(activity); }
+            @Override public void onActivityDestroyed(Activity activity) {
+                if (comparison != null) comparison.pause(activity);
+                targets.activityDestroyed(activity);
+            }
             @Override public void onActivityStarted(Activity activity) {}
-            @Override public void onActivityPaused(Activity activity) {}
+            @Override public void onActivityPaused(Activity activity) {
+                if (comparison != null) comparison.pause(activity);
+            }
             @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
         });
         observingActivities = true;
@@ -675,16 +688,33 @@ final class PlaybackHooks {
                 Log.d(TAG, "Could not observe live preferences", unavailable);
             }
         }
-        if (latest == null || !observingSettings) latest = settings(app);
+        if (savedSettings == null || !observingSettings) refreshSettings(app);
         return latest;
     }
 
+    private boolean usesRenderer(Settings settings) {
+        // Comparison keeps the decoder attached while offering an unprocessed view of the same frame.
+        return comparison != null || settings.model() != UpscaleModel.NONE;
+    }
+
     private synchronized void refreshSettings(Application app) {
-        Settings updated = settings(app);
+        savedSettings = settings(app);
+        applySettings();
+    }
+
+    private synchronized void selectComparisonModel(UpscaleModel model) {
+        comparisonModel = model;
+        applySettings();
+    }
+
+    // Both persistent changes and Debug selections go through the same playback updates.
+    private void applySettings() {
+        Settings updated = comparisonModel == null ? savedSettings : savedSettings.withModel(comparisonModel);
         if (updated.equals(latest)) return;
         latest = updated;
         Diagnostics.info("settings changed " + updated);
         for (Session session : sessions()) session.owner.post(session::applyLatest);
+        if (comparison != null) comparison.invalidate();
     }
 
     private void resetVisiblePerformance(Activity activity, boolean visible) {
@@ -700,7 +730,6 @@ final class PlaybackHooks {
                 } else if (visible) session.showOriginal();
                 if (!visible) {
                     session.owner.removeCallbacks(session.originalStatus);
-                    session.indicator.invalidate();
                 }
             });
         }
@@ -709,7 +738,7 @@ final class PlaybackHooks {
     private Settings settings(Application app) {
         try (Cursor values = app.getContentResolver().query(Settings.URI, null, null, null, null)) {
             if (values != null && values.moveToFirst()) {
-                int fallbackColumn = values.getColumnIndex(Settings.AI_FALLBACK);
+                int fallbackColumn = values.getColumnIndex(Settings.FSRCNN_FALLBACK_KEY);
                 return Settings.validated(values.getInt(0), values.getInt(1),
                         values.getInt(2), values.getInt(3) != 0,
                         fallbackColumn < 0 ? Settings.FALLBACK_FSR : values.getInt(fallbackColumn));
@@ -814,6 +843,7 @@ final class PlaybackHooks {
     }
 
     private void viewSecured(ViewTargets.Target target) {
+        if (comparison != null) comparison.invalidate();
         for (Session session : sessions()) {
             if (session.target == target) session.returnToOriginal("安全显示表面");
         }
@@ -844,11 +874,28 @@ final class PlaybackHooks {
         synchronized (players) { return new ArrayList<>(players.values()); }
     }
 
-    private final class Session {
+    private Session comparisonVideo(View root, Rect visible) {
+        Session newest = null;
+        synchronized (players) {
+            for (Session session : players.values()) {
+                if ((newest != null && session.sequence <= newest.sequence) || session.awaitingHost
+                        || session.target.secure || session.engine.restricted()) continue;
+                View view = session.view();
+                if (view == null || !view.isAttachedToWindow() || !view.isShown() || view.getRootView() != root
+                        || !view.getGlobalVisibleRect(visible) || visible.width() < view.getWidth() * .66f
+                        || visible.height() < view.getHeight() * .66f || !session.current()) continue;
+                newest = session;
+            }
+        }
+        return newest;
+    }
+
+    private final class Session implements PlaybackComparison.Video {
         final WeakReference<Object> player;
         final WeakReference<Object> setterOwner;
         final WeakReference<Object> nativePlayer;
-        final String id = "session=" + IDS.incrementAndGet();
+        final int sequence = IDS.incrementAndGet();
+        final String id = "session=" + sequence;
         final Object[] args;
         final Member setter;
         final Engine engine;
@@ -859,7 +906,6 @@ final class PlaybackHooks {
         final OutputPath path;
         final Handler owner;
         final PowerManager power;
-        final StatusIndicator indicator;
         final Runnable originalStatus = this::showOriginal;
         final AtomicBoolean rebindOnPrepare = new AtomicBoolean();
         final AtomicBoolean reportedDisplaySurface = new AtomicBoolean();
@@ -871,7 +917,9 @@ final class PlaybackHooks {
         volatile long nominalFrameInterval;
         volatile boolean closed;
         Settings applied;
-        volatile int blockedMode = -1;
+        volatile UpscaleModel blockedModel;
+        private volatile VideoAlgorithm comparisonAlgorithm;
+        private boolean originalBound = true;
         boolean playing = true;
 
         Session(Object outputOwner, Object setterOwner, Member setter, Object[] args, Application app, Engine engine, Surface original,
@@ -893,7 +941,6 @@ final class PlaybackHooks {
             owner = new Handler(caller == null ? Looper.getMainLooper() : caller);
             power = app.getSystemService(PowerManager.class);
             applied = settings;
-            indicator = new StatusIndicator(target.view(), settings.detailed(), awaitingHost ? id : name);
         }
 
         boolean current() {
@@ -905,6 +952,21 @@ final class PlaybackHooks {
         }
 
         boolean destinationValid() { return original.isValid() && target.generation == generation; }
+
+        @Override public View view() { return target.view(); }
+
+        @Override public VideoAlgorithm algorithm() { return comparisonAlgorithm; }
+
+        private void comparisonFrame(VideoAlgorithm actual) {
+            if (comparison == null || comparisonAlgorithm == actual) return;
+            comparisonAlgorithm = actual;
+            comparison.invalidate();
+        }
+
+        private void recordProcessing(VideoAlgorithm actual) {
+            comparisonFrame(actual);
+            if (target.visible) Diagnostics.activeAlgorithm(actual);
+        }
 
         Render prepareRender(Settings prefs) {
             Render next = new Render(this, prefs);
@@ -922,6 +984,7 @@ final class PlaybackHooks {
 
         void onBound() {
             if (!current()) return;
+            if (comparison != null) comparison.invalidate();
             Render active = render;
             if (active != null) {
                 active.accept();
@@ -943,7 +1006,8 @@ final class PlaybackHooks {
             // A reset can change the video while leaving the player's output Surface bound.
             codecSize = null;
             nominalFrameInterval = 0;
-            blockedMode = -1;
+            blockedModel = null;
+            comparisonFrame(null);
             if (path == OutputPath.PLAYER) rebindOnPrepare.set(true);
             Render active = render;
             if (active != null) active.renderer.resetPlayback();
@@ -955,7 +1019,7 @@ final class PlaybackHooks {
             if (!rebindOnPrepare.getAndSet(false) || !current() || restoringOriginal
                     || target.secure || engine.restricted()) return;
             Render active = render;
-            if (active == null || latest.mode() == Settings.ORIGINAL) return;
+            if (active == null || !usesRenderer(latest)) return;
             Object[] enhancedArgs = args.clone();
             enhancedArgs[0] = active.input;
             try {
@@ -981,15 +1045,13 @@ final class PlaybackHooks {
             }
             if (!value) {
                 owner.removeCallbacks(originalStatus);
-                indicator.invalidate();
             }
         }
 
         void showOriginal() {
             owner.removeCallbacks(originalStatus);
-            if (!current() || awaitingHost || render != null || restoringOriginal) return;
-            indicator.frame(new StatusIndicator.Frame(source(), target.screen, List.of(), null,
-                    VideoAlgorithm.ORIGINAL, null));
+            if (!current() || awaitingHost || render != null || restoringOriginal || !originalBound) return;
+            recordProcessing(VideoAlgorithm.ORIGINAL);
             if (playing) owner.postDelayed(originalStatus, 1000);
         }
 
@@ -1002,21 +1064,22 @@ final class PlaybackHooks {
             if (resolvedHost && !resolveHost()) return;
             Settings previous = applied;
             applied = wanted;
-            indicator.detailed(wanted.detailed());
-            if (wanted.mode() != previous.mode() || wanted.aiFallback() != previous.aiFallback()) blockedMode = -1;
+            if (wanted.model() != previous.model() || wanted.fsrcnnFallback() != previous.fsrcnnFallback()) {
+                blockedModel = null;
+            }
             if (restoringOriginal) return;
             Render active = render;
             if (active != null) {
                 if (target.secure || engine.restricted()) {
                     restore(active, "受保护或 HDR 视频", true);
-                } else if (wanted.mode() == Settings.ORIGINAL) {
+                } else if (!usesRenderer(wanted)) {
                     restore(active, "切换原画", false);
                 } else {
                     active.renderer.settingsChanged(wanted);
                 }
                 return;
             }
-            if (wanted.mode() == Settings.ORIGINAL || wanted.mode() == blockedMode
+            if (!usesRenderer(wanted) || wanted.model() == blockedModel
                     || target.secure || engine.restricted()) {
                 if (resolvedHost) showOriginal();
                 return;
@@ -1031,6 +1094,7 @@ final class PlaybackHooks {
             if (scene == null) return false;
             name = id + " scene=" + scene.label;
             awaitingHost = false;
+            if (comparison != null) comparison.invalidate();
             Diagnostics.info(name + " playback host attached " + describe(target));
             return true;
         }
@@ -1038,7 +1102,7 @@ final class PlaybackHooks {
         private void bindEnhancement(Settings wanted) {
             Render next = prepareRender(wanted);
             if (next == null) {
-                blockedMode = wanted.mode();
+                blockedModel = wanted.model();
                 return;
             }
             if (!current() || !wanted.equals(latest) || target.secure || engine.restricted()) {
@@ -1064,6 +1128,7 @@ final class PlaybackHooks {
         }
 
         void returnToOriginal(String reason) {
+            if (comparison != null) comparison.invalidate();
             owner.post(() -> {
                 Render active = render;
                 if (active != null && current()) restore(active, reason, true);
@@ -1073,8 +1138,9 @@ final class PlaybackHooks {
         private void restore(Render active, String reason, boolean block) {
             if (restoringOriginal) return;
             restoringOriginal = true;
-            if (block) blockedMode = applied.mode();
-            indicator.invalidate();
+            if (block) blockedModel = applied.model();
+            originalBound = false;
+            comparisonFrame(null);
             decoderInputs.remove(active.input);
             active.renderer.afterClose(() -> owner.post(() -> {
                 if (!current() || render != active) return;
@@ -1085,6 +1151,7 @@ final class PlaybackHooks {
                     if (!bindSurface(ownerPlayer, args)) {
                         throw new IllegalStateException("Player rejected the original surface");
                     }
+                    originalBound = true;
                     showOriginal();
                     Diagnostics.info(name + " restored original surface: " + reason);
                     applyLatest();
@@ -1134,7 +1201,7 @@ final class PlaybackHooks {
                 outputs.remove(target, this);
                 if (engine.session == this) engine.session = null;
             }
-            indicator.close();
+            if (comparison != null) comparison.invalidate();
             Render active = render;
             if (active != null) detach(active);
             Diagnostics.info(name + " output closed reason=" + reason);
@@ -1180,10 +1247,14 @@ final class PlaybackHooks {
         @Override public int thermalStatus() {
             return session.power == null ? 0 : session.power.getCurrentThermalStatus();
         }
-        @Override public void frame(StatusIndicator.Frame frame) {
-            if (session.render == this && session.current() && !session.restoringOriginal) {
-                session.indicator.frame(frame);
-            }
+        @Override public StatusIndicator.Layout statusLayout() { return session.target.statusLayout; }
+        @Override public boolean canPresent() {
+            return session.render == this && session.current() && !session.restoringOriginal
+                    && !session.target.secure && !session.engine.restricted();
+        }
+
+        @Override public void frame(VideoAlgorithm algorithm) {
+            if (canPresent()) session.recordProcessing(algorithm);
         }
         @Override public void failed(String reason) {
             session.owner.post(() -> {

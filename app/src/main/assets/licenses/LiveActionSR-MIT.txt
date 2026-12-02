@@ -1,0 +1,36 @@
+MIT License
+
+Copyright (c) 2026 PianoNic
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+Model weights: LiveActionSR-2x balanced and quality by PianoNic.
+https://github.com/PianoNic/LiveActionSR/tree/main/models
+https://huggingface.co/PianoNic/LiveActionSR-2x
+
+The training footage and its attribution:
+
+- _Tears of Steel_ — (CC) Blender Foundation | mango.blender.org, CC BY 3.0
+- _Chimera_, _El Fuente_, _Meridian_, _Nocturne_, _Sparks_ — Netflix Open Content, CC BY 4.0
+- TU München 1080p test sequences — courtesy TU München, LDV (no restrictions)
+- SVT MultiFormat test sequences — courtesy SVT Sveriges Television AB (no restrictions)
+- UVG-VCM — Ultra Video Group, Tampere University, CC BY 4.0 (T. Partanen et al., "UVG-VCM:
+  Benchmarking dataset for machine-oriented visual data compression", QoMEX 2026)
+
+See [`training/DATASETS.md`](../training/DATASETS.md) for the sources and their terms.

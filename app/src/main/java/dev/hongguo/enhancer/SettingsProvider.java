@@ -24,10 +24,10 @@ public final class SettingsProvider extends ContentProvider {
         if (Settings.ACTIVE_URI.equals(uri)) return active();
         if (!Settings.URI.equals(uri)) throw new IllegalArgumentException("Unknown URI");
         Settings settings = Settings.read(Settings.preferences(getContext()));
-        MatrixCursor result = new MatrixCursor(new String[]{"mode", "input", "output", "detailed",
-                Settings.AI_FALLBACK}, 1);
-        result.addRow(new Object[]{settings.mode(), settings.input(), settings.output(),
-                settings.detailed() ? 1 : 0, settings.aiFallback()});
+        MatrixCursor result = new MatrixCursor(new String[]{Settings.MODEL_KEY, "input", "output", "detailed",
+                Settings.FSRCNN_FALLBACK_KEY}, 1);
+        result.addRow(new Object[]{settings.model().storedValue, settings.input(), settings.output(),
+                settings.detailed() ? 1 : 0, settings.fsrcnnFallback()});
         return result;
     }
 
