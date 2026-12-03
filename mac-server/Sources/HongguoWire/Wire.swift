@@ -16,13 +16,17 @@ public enum Wire {
 
     public enum Model: UInt32 {
         case rtx = 1, apple, passthrough, automatic
+        case rtxMedium = 5, rtxHigh, rtxUltra
 
         public var label: String {
             switch self {
             case .rtx: "NVIDIA RTX VSR 1.8.2 · High Bitrate Low（Mode 16）· Mac"
             case .apple: "Apple VideoToolbox 低延迟超分 · Mac"
             case .passthrough: "直通 · Mac"
-            case .automatic: "自动选择 Mac 模型"
+            case .automatic: "自动选择远程模型"
+            case .rtxMedium: "NVIDIA RTX VSR Medium（Mode 2）"
+            case .rtxHigh: "NVIDIA RTX VSR High（Mode 3）"
+            case .rtxUltra: "NVIDIA RTX VSR Ultra（Mode 4）"
             }
         }
     }

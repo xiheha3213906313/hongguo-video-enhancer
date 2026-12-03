@@ -17,7 +17,10 @@ enum VideoAlgorithm {
     REMOTE_RTX("NVIDIA RTX VSR 1.8.2 · High Bitrate Low（Mode 16）· Mac", "RTX VSR 1.8.2 Mode 16"),
     REMOTE_APPLE("Apple VideoToolbox 低延迟超分 · Mac", "Apple VideoToolbox 超分"),
     REMOTE_PASSTHROUGH("直通 · Mac", "直通 · Mac"),
-    REMOTE_FALLBACK("FSR 1 · 手机", "FSR 1 · 手机");
+    REMOTE_FALLBACK("FSR 1 · 手机", "FSR 1 · 手机"),
+    REMOTE_RTX_MEDIUM("NVIDIA RTX VSR Medium（Mode 2）", "RTX VSR Medium（2）"),
+    REMOTE_RTX_HIGH("NVIDIA RTX VSR High（Mode 3）", "RTX VSR High（3）"),
+    REMOTE_RTX_ULTRA("NVIDIA RTX VSR Ultra（Mode 4）", "RTX VSR Ultra（4）");
 
     final String label;
     final String shortLabel;
@@ -25,6 +28,18 @@ enum VideoAlgorithm {
     VideoAlgorithm(String label, String shortLabel) {
         this.label = label;
         this.shortLabel = shortLabel;
+    }
+
+    static VideoAlgorithm forRemoteModel(int model) {
+        return switch (model) {
+            case RemoteWire.RTX -> REMOTE_RTX;
+            case RemoteWire.APPLE -> REMOTE_APPLE;
+            case RemoteWire.PASSTHROUGH -> REMOTE_PASSTHROUGH;
+            case RemoteWire.RTX_MEDIUM -> REMOTE_RTX_MEDIUM;
+            case RemoteWire.RTX_HIGH -> REMOTE_RTX_HIGH;
+            case RemoteWire.RTX_ULTRA -> REMOTE_RTX_ULTRA;
+            default -> null;
+        };
     }
 
     boolean isLiveAction() {

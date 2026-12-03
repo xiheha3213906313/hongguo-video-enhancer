@@ -12,6 +12,7 @@ final class RemoteWire {
     static final int START = 1, CONFIG = 2, FRAME = 3, READY = 4, ERROR = 5;
     static final int AVC = 1, HEVC = 2;
     static final int RTX = 1, APPLE = 2, PASSTHROUGH = 3, AUTOMATIC = 4;
+    static final int RTX_MEDIUM = 5, RTX_HIGH = 6, RTX_ULTRA = 7;
     static final int MAX_PACKET = 4 * 1024 * 1024;
     static final int MAX_CONFIG = 64 * 1024;
     static final int META_SIZE = 26;

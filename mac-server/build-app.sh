@@ -9,6 +9,8 @@ executables="$app/Contents/MacOS"
 mkdir -p "$executables"
 cp "$bin/HongguoMac" "$executables/"
 cp "$root/Info.plist" "$app/Contents/Info.plist"
+mkdir -p "$app/Contents/Resources"
+cp "$root"/licenses/MLX-DLSS-*.txt "$app/Contents/Resources/"
 
 metallib="$bin/mlx-swift_Cmlx.bundle/Contents/Resources/default.metallib"
 if [[ ! -s "$metallib" ]]; then

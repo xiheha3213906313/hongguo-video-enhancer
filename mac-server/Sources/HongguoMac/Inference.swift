@@ -8,7 +8,7 @@ import HongguoWire
 import Metal
 import VideoToolbox
 
-private final class PixelPool {
+final class PixelPool {
     private let pool: CVPixelBufferPool
 
     init(_ attributes: [String: Any]) throws {
@@ -31,12 +31,27 @@ private final class PixelPool {
 final class Models {
     private let weights: URL?
     private let fingerprint: String?
+    private let standardDirectory: URL?
     private var cached: MLXNativeSuperResolver?
+    private var standardModels: [Wire.Model: StandardVSR] = [:]
     private let lock = NSLock()
 
-    init(weights: URL?, fingerprint: String?) {
+    init(weights: URL?, fingerprint: String?, standardDirectory: URL?) {
         self.weights = weights
         self.fingerprint = fingerprint
+        self.standardDirectory = standardDirectory
+    }
+
+    fileprivate func standard(_ model: Wire.Model) throws -> StandardVSR {
+        try lock.withLock {
+            if let loaded = standardModels[model] { return loaded }
+            guard let standardDirectory else {
+                throw Wire.Failure("Import \(model.label) with tools/convert-rtx-vsr.py and set --vsr-model-dir")
+            }
+            let loaded = try StandardVSR(model: model, directory: standardDirectory)
+            standardModels[model] = loaded
+            return loaded
+        }
     }
 
     fileprivate func rtx() throws -> MLXNativeSuperResolver {
@@ -113,9 +128,14 @@ private final class AppleScaler {
 }
 
 final class Inference {
-    private let rtx: MLXNativeSuperResolver?
-    private let writer: MLXPixelBufferWriter?
-    private let apple: AppleScaler?
+    private enum Path {
+        case mode16(MLXNativeSuperResolver, MLXPixelBufferWriter)
+        case standard(StandardVSR, StandardVSRVideo)
+        case apple(AppleScaler)
+        case passthrough
+    }
+
+    private let path: Path
     private let output: PixelPool
     private let ci: CIContext
     private let color = CGColorSpace(name: CGColorSpace.itur_709)!
@@ -132,25 +152,26 @@ final class Inference {
             kCVPixelBufferIOSurfacePropertiesKey as String: [String: Any]()
         ])
         let selected = requested ?? spec.model
-        if selected == .rtx || selected == .automatic, let candidate = try? models.rtx() {
-            rtx = candidate
-            writer = try MLXPixelBufferWriter(width: spec.inputWidth * 2, height: spec.inputHeight * 2)
-            apple = nil
-            model = .rtx
-        } else {
-            rtx = nil
-            writer = nil
-            switch selected {
-            case .rtx:
-                _ = try models.rtx()
-                throw Wire.Failure("RTX model unavailable")
-            case .apple, .automatic:
-                apple = try AppleScaler(spec)
+        switch selected {
+        case .rtx, .automatic:
+            let resolver = selected == .rtx ? try models.rtx() : try? models.rtx()
+            if let resolver {
+                path = try .mode16(resolver, MLXPixelBufferWriter(width: spec.inputWidth * 2, height: spec.inputHeight * 2))
+                model = .rtx
+            } else {
+                path = try .apple(AppleScaler(spec))
                 model = .apple
-            case .passthrough:
-                apple = nil
-                model = .passthrough
             }
+        case .apple:
+            path = try .apple(AppleScaler(spec))
+            model = .apple
+        case .rtxMedium, .rtxHigh, .rtxUltra:
+            path = try .standard(models.standard(selected),
+                                 StandardVSRVideo(device: gpu, width: spec.inputWidth * 2, height: spec.inputHeight * 2))
+            model = selected
+        case .passthrough:
+            path = .passthrough
+            model = .passthrough
         }
     }
 
@@ -171,13 +192,16 @@ final class Inference {
 
     func process(_ pixel: CVPixelBuffer, time: CMTime) async throws -> CVPixelBuffer {
         let result: CVPixelBuffer
-        if let rtx, let writer {
+        switch path {
+        case let .mode16(rtx, writer):
             let frame = try MLXVideoFrame(pixelBuffer: MLXPixelBuffer(pixel))
             let enhanced = try await rtx.upscale(frame)
             result = try await writer.write(enhanced).buffer
-        } else if let apple {
+        case let .standard(resolver, video):
+            result = try await resolver.process(MLXPixelBuffer(pixel), video: video).buffer
+        case let .apple(apple):
             result = try await apple.process(pixel, time: time, convert: render)
-        } else {
+        case .passthrough:
             result = pixel
         }
         let target = try output.next()

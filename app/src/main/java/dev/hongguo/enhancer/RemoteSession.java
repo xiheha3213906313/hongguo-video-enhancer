@@ -39,12 +39,7 @@ final class RemoteSession implements AutoCloseable {
                 int uploadMbps, int downloadMbps) {}
     record Frame(long sequence, long ptsUs, long captureNs, int flags, int model) {
         VideoAlgorithm algorithm() {
-            return switch (model) {
-                case RemoteWire.RTX -> VideoAlgorithm.REMOTE_RTX;
-                case RemoteWire.APPLE -> VideoAlgorithm.REMOTE_APPLE;
-                case RemoteWire.PASSTHROUGH -> VideoAlgorithm.REMOTE_PASSTHROUGH;
-                default -> null;
-            };
+            return VideoAlgorithm.forRemoteModel(model);
         }
     }
     private record Encoded(Frame frame, byte[] data) {}
@@ -92,9 +87,9 @@ final class RemoteSession implements AutoCloseable {
                             "HongguoSR-Download").start();
                 }
             }
-            @Override public void onServiceDisconnected(ComponentName name) { fail("Mac 连接服务中断", null); }
-            @Override public void onBindingDied(ComponentName name) { fail("Mac 连接服务退出", null); }
-            @Override public void onNullBinding(ComponentName name) { fail("Mac 连接服务不可用", null); }
+            @Override public void onServiceDisconnected(ComponentName name) { fail("超分服务器连接服务中断", null); }
+            @Override public void onBindingDied(ComponentName name) { fail("超分服务器连接服务退出", null); }
+            @Override public void onNullBinding(ComponentName name) { fail("超分服务器连接服务不可用", null); }
         };
     }
 
@@ -102,9 +97,9 @@ final class RemoteSession implements AutoCloseable {
         try {
             bound = app.bindService(new Intent().setClassName(BuildConfig.APPLICATION_ID,
                     RemoteTransportService.class.getName()), connection, Context.BIND_AUTO_CREATE);
-            if (!bound) fail("无法启动 Mac 连接服务", null);
+            if (!bound) fail("无法启动 超分服务器连接服务", null);
         } catch (RuntimeException denied) {
-            fail("无法访问 Mac 连接服务", denied);
+            fail("无法访问 超分服务器连接服务", denied);
         }
     }
 
@@ -134,7 +129,7 @@ final class RemoteSession implements AutoCloseable {
     private void exchange(IRemoteTransport transport) {
         try {
             ParcelFileDescriptor opened = transport.open();
-            if (opened == null) throw new IOException("请在模块设置中完成 Mac 配对，或等待上一会话结束");
+            if (opened == null) throw new IOException("请在模块设置中完成 超分服务器配对，或等待上一会话结束");
             synchronized (this) {
                 if (closed.get()) {
                     RemoteTransportService.closePipe(opened);
@@ -160,7 +155,8 @@ final class RemoteSession implements AutoCloseable {
                         if (data.remaining() <= RemoteWire.META_SIZE) throw new IOException("空回传帧");
                         Frame frame = new Frame(data.getLong(), data.getLong(), data.getLong(),
                                 data.get() & 255, data.get() & 255);
-                        if (frame.algorithm() == null || frame.captureNs() <= 0
+                        if (frame.algorithm() == null || (spec.model() != RemoteWire.AUTOMATIC && frame.model() != spec.model())
+                                || frame.captureNs() <= 0
                                 || frame.captureNs() > System.nanoTime() || frame.sequence() <= 0
                                 || frame.flags() > 1) throw new IOException("无效的回传帧元数据");
                         byte[] accessUnit = Arrays.copyOfRange(packet.payload(), RemoteWire.META_SIZE,
@@ -173,11 +169,11 @@ final class RemoteSession implements AutoCloseable {
                     }
                     case RemoteWire.ERROR -> throw new IOException(new String(packet.payload(),
                             0, Math.min(200, packet.payload().length), StandardCharsets.UTF_8));
-                    default -> throw new IOException("未知的 Mac 消息");
+                    default -> throw new IOException("未知的 超分服务器消息");
                 }
             }
         } catch (Exception failure) {
-            fail("Mac 连接不可用", failure);
+            fail("超分服务器连接不可用", failure);
         }
     }
 
@@ -188,7 +184,7 @@ final class RemoteSession implements AutoCloseable {
             try {
                 if (!closed.get()) task.run();
             } catch (RuntimeException | IOException failure) {
-                fail("Mac 回传解码失败", failure);
+                fail("远程回传解码失败", failure);
             } finally {
                 incomingCount.decrementAndGet();
             }
@@ -205,13 +201,13 @@ final class RemoteSession implements AutoCloseable {
                 if (next != null) RemoteWire.write(out, next.type(), next.payload());
             }
         } catch (Exception failure) {
-            fail("Mac 上传中断", failure);
+            fail("远程上传中断", failure);
         }
     }
 
     private void send(int type, byte[] payload) {
         if (!closed.get() && !outgoing.offer(new RemoteWire.Packet(type, payload))) {
-            fail("Mac 上传积压", null);
+            fail("远程上传积压", null);
         }
     }
 
@@ -342,7 +338,7 @@ final class RemoteSession implements AutoCloseable {
                 try {
                     drainDecoder();
                 } catch (IOException | RuntimeException invalid) {
-                    fail("Mac 回传解码输入失败", invalid);
+                    fail("远程回传解码输入失败", invalid);
                 }
             }
             @Override public void onOutputBufferAvailable(MediaCodec source, int index, MediaCodec.BufferInfo info) {
@@ -358,12 +354,12 @@ final class RemoteSession implements AutoCloseable {
                     }
                     source.releaseOutputBuffer(index, frame.captureNs());
                 } catch (RuntimeException lostSurface) {
-                    fail("Mac 回传输出不可用", lostSurface);
+                    fail("远程回传输出不可用", lostSurface);
                 }
             }
             @Override public void onOutputFormatChanged(MediaCodec source, MediaFormat format) {}
             @Override public void onError(MediaCodec source, MediaCodec.CodecException error) {
-                fail("Mac 回传解码故障", error);
+                fail("远程回传解码故障", error);
             }
         }, codecs);
         decoder.configure(format, decoderSurface, null, 0);

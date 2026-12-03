@@ -22,7 +22,7 @@ Debug 测试包在推荐流和追剧页显示「对比」悬浮球。展开后�
 
 ## Mac 超分
 
-Mac 伴侣程序支持 `NVIDIA RTX VSR 1.8.2 · High Bitrate Low（Mode 16）`、`Apple VideoToolbox 低延迟超分` 和诊断用直通。使用独立的 Mac 输入上限、HEVC 优先的硬件传输和本地 FSR 1 回退。设置页选择模型，播放角标显示实际回显路径。
+Mac 伴侣程序支持 NVIDIA RTX VSR 1.8.2 的 High Bitrate Low（Mode 16）、Medium（Mode 2）、High（Mode 3）和 Ultra（Mode 4），也可选 Apple VideoToolbox 低延迟超分或直通。在手机设置页选择模型，播放角标显示实际回显路径。远程传输优先采用 HEVC 硬件编解码，连接或推理失败时回退到手机端 FSR 1。
 
 ### 构建与启动
 
@@ -36,7 +36,7 @@ open -n 'mac-server/.build/Hongguo VSR.app' --args \
   --secret-file "$PWD/.local/hongguo-mac/secret.hex"
 ```
 
-在「Mac 连接」填写地址、端口、证书 SHA-256 和 `.local/hongguo-mac/secret.hex` 中的配对密钥。证书指纹由身份生成脚本输出，Mac 启动时也会打印。重新配对可在手机撤销记录，在 Mac 使用新的密钥文件并重启服务。
+在「超分服务器」填写地址、端口、证书 SHA-256 和 `.local/hongguo-mac/secret.hex` 中的配对密钥。证书指纹由身份生成脚本输出，Mac 启动时也会打印。重新配对可在手机撤销记录，在 Mac 使用新的密钥文件并重启服务。
 
 | 连接 | Mac 启动选项 | 手机设置 |
 | --- | --- | --- |
@@ -46,23 +46,38 @@ open -n 'mac-server/.build/Hongguo VSR.app' --args \
 
 ### 导入 RTX VSR
 
-从 [NVIDIA 官方 Linux nvidia-vfx 0.1.0.1 软件包](https://pypi.nvidia.com/nvidia-vfx/)中取得兼容版本的 `nvvfx/libs/libnvidia-ngx-vsr.so.1.8.2`，按适用许可在本地使用。使用 [固定版 MLX-DLSS 转换器](https://github.com/iamwavecut/MLX-DLSS/blob/e6e030caabe5f023bf367dd8328718f7ef8fcf3e/docs/super-resolution.md)生成权重并计算哈希。
+从 NVIDIA 官方 Linux `nvidia-vfx 0.1.0.1` 软件包解出 `nvvfx/libs/libnvidia-ngx-vsr.so.1.8.2`，按适用许可在本地使用。[官方软件包索引](https://pypi.nvidia.com/nvidia-vfx/)
+
+**Medium、High、Ultra** 共用一次转换流程。转换器核对原始库的 SHA-256，逐档导出独立的 FP16 权重。High 和 Ultra 使用原始模型的 2× 输出头。Mac 通过 MLX 和 Metal 执行这三档推理。
+
+```sh
+mkdir -p .local
+unzip -p /path/to/nvidia_vfx-0.1.0.1-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl \
+  nvvfx/libs/libnvidia-ngx-vsr.so.1.8.2 > .local/libnvidia-ngx-vsr.so.1.8.2
+python3 tools/convert-rtx-vsr.py .local/libnvidia-ngx-vsr.so.1.8.2 .local/vsr-models
+```
+
+启动 Mac 程序时增加 `--vsr-model-dir "$PWD/.local/vsr-models"`。服务会按手机选定的档位加载并核对对应权重。三档均可使用上面的 USB、局域网和 Tailscale 连接。
+
+**High Bitrate Low（Mode 16）** 使用固定版转换器生成权重并计算哈希。[MLX-DLSS 转换文档](https://github.com/iamwavecut/MLX-DLSS/blob/e6e030caabe5f023bf367dd8328718f7ef8fcf3e/docs/super-resolution.md)
 
 ```sh
 mlxdlss-weights extract-vsr libnvidia-ngx-vsr.so.1.8.2 .local/vsr.safetensors
 shasum -a 256 .local/vsr.safetensors
 ```
 
-启动 Mac 程序时增加 `--weights "$PWD/.local/vsr.safetensors" --weights-sha256 <上一步哈希>`。权重、证书和私有密钥保存在本地。自动档优先选择已导入的 RTX VSR，随后尝试 Apple VideoToolbox。
+启动 Mac 程序时增加 `--weights "$PWD/.local/vsr.safetensors" --weights-sha256 <上一步哈希>`。可同时提供三档模型目录与 Mode 16 权重。自动档优先选 Mode 16，随后尝试 Apple VideoToolbox。权重、证书和私有密钥保存在本地。
 
 ### 真机验证
 
 - 先用「直通 · Mac」对照红果原画，再选 RTX VSR。用同一片段验证 USB、局域网和 Tailscale，观察实际角标、显示帧率、Mac 推理耗时和 Android 诊断。
 - 当前回显采用低缓冲，限制返回帧的最大年龄为 100 ms。此值用于控制累积延迟。用外部闪光/提示音测试确认扬声器与蓝牙的实际音画偏差。诊断版可用 `adb logcat -s HongguoSR` 记录可观察的 `audioClock` 和 `videoClock`；验证音频可控且视频可提前提交后再开放 500–3000 ms 的缓冲模式。
-- 用 Mac 二进制的 `--benchmark clip.mp4 --model rtx --frames 300` 和相同权重选项测试竖屏样片。该命令报告串行处理和推理耗时。持续吞吐使用真机串流另测。540p 到 1080p 优先验收，再测试 720p 到 1440p。
+- 用 Mac 二进制的 `--benchmark clip.mp4 --model rtx-medium --frames 300 --vsr-model-dir "$PWD/.local/vsr-models"` 测试竖屏样片。将模型改为 `rtx-high`、`rtx-ultra` 分别测高档和超高档。该命令报告串行帧率与推理耗时。Mac 真机持续帧率、同源画质和与 NVIDIA SDK 输出的一致性待实测。540p 到 1080p 优先验收，再测试 720p 到 1440p。
 - 切集、暂停、拖动进度、退到后台和拔线时确认本地回退及旧帧隔离。诊断版只记录接口信息，受保护、HDR 及无法确认的播放路径保持本地播放。
 
 协议定义与边界见 [远程视频协议](protocol/README.md)。
+
+Windows 和 Linux 的 NVIDIA RTX 主机也可提供相同的三档模型。[RTX 主机说明](rtx-server/README.md)
 
 ## 诊断与验收
 

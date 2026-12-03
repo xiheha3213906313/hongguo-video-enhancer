@@ -106,7 +106,7 @@ public final class RemoteTransportService extends Service {
                 upload.start();
                 copy(mediaTls.getInputStream(), new FileOutputStream(pipe.getFileDescriptor()));
             } catch (Exception failure) {
-                android.util.Log.i(ModuleEntry.TAG, "Mac transport ended: " + failure.getClass().getSimpleName());
+                android.util.Log.i(ModuleEntry.TAG, "Remote transport ended: " + failure.getClass().getSimpleName());
             } finally {
                 close();
             }
@@ -150,11 +150,11 @@ public final class RemoteTransportService extends Service {
             }
 
             @Override public void checkServerTrusted(X509Certificate[] chain, String authType) throws CertificateException {
-                if (chain == null || chain.length == 0) throw new CertificateException("Missing Mac certificate");
+                if (chain == null || chain.length == 0) throw new CertificateException("Missing server certificate");
                 try {
                     chain[0].checkValidity();
                     byte[] actual = MessageDigest.getInstance("SHA-256").digest(chain[0].getEncoded());
-                    if (!MessageDigest.isEqual(fingerprint, actual)) throw new CertificateException("Mac certificate pin mismatch");
+                    if (!MessageDigest.isEqual(fingerprint, actual)) throw new CertificateException("Server certificate pin mismatch");
                 } catch (java.security.NoSuchAlgorithmException unavailable) {
                     throw new CertificateException(unavailable);
                 }

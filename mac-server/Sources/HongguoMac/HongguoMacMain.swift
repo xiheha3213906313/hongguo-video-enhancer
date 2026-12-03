@@ -14,7 +14,7 @@ private struct Options {
         var flags: Set<String> = []
         var iterator = arguments.makeIterator()
         let named = ["--listen", "--port", "--identity", "--secret-file", "--weights", "--weights-sha256",
-                     "--benchmark", "--model", "--frames"]
+                     "--vsr-model-dir", "--benchmark", "--model", "--frames"]
         while let key = iterator.next() {
             if ["--bonjour", "--headless", "--help"].contains(key) { flags.insert(key) }
             else if named.contains(key), let value = iterator.next(), !value.hasPrefix("--"), values[key] == nil {
@@ -55,12 +55,15 @@ struct HongguoMacMain {
                 print("""
                     HongguoMac --identity FILE --secret-file FILE [--listen HOST|all] [--port 45678]
                                [--bonjour] [--headless] [--weights FILE --weights-sha256 HEX]
-                    HongguoMac --benchmark CLIP --model rtx|apple|direct [--frames N] [weights options]
+                               [--vsr-model-dir DIRECTORY]
+                    HongguoMac --benchmark CLIP --model rtx|rtx-medium|rtx-high|rtx-ultra|apple|direct
+                               [--frames N] [weights options]
                     """)
                 return
             }
             let models = Models(weights: options.values["--weights"].map { URL(fileURLWithPath: $0) },
-                                fingerprint: options.values["--weights-sha256"]?.lowercased())
+                                fingerprint: options.values["--weights-sha256"]?.lowercased(),
+                                standardDirectory: options.values["--vsr-model-dir"].map { URL(fileURLWithPath: $0) })
             if let path = options.values["--benchmark"] {
                 try await benchmark(path, options: options, models: models)
                 return
@@ -112,6 +115,9 @@ struct HongguoMacMain {
         let model: Wire.Model
         switch options.values["--model"] ?? "rtx" {
         case "rtx": model = .rtx
+        case "rtx-medium": model = .rtxMedium
+        case "rtx-high": model = .rtxHigh
+        case "rtx-ultra": model = .rtxUltra
         case "apple": model = .apple
         case "direct": model = .passthrough
         default: throw Wire.Failure("Unknown benchmark model")

@@ -195,7 +195,7 @@ class SettingsActivity : ComponentActivity() {
                     }
                     Spacer(Modifier.height(12.dp))
                     Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(0.dp)) {
-                        SuperArrow(title = "Mac 连接", onClick = { showRemote.value = true })
+                        SuperArrow(title = "超分服务器", onClick = { showRemote.value = true })
                         SettingsDivider()
                         SuperArrow(title = "诊断日志", onClick = { showDiagnostics.value = true })
                     }
@@ -253,18 +253,18 @@ class SettingsActivity : ComponentActivity() {
         var download by remember { mutableStateOf(saved.downloadMbps().takeIf { it > 0 }?.toString().orEmpty()) }
         var status by remember { mutableStateOf("") }
 
-        SuperDialog(show = show, title = "Mac 连接", onDismissRequest = { show.value = false }) {
+        SuperDialog(show = show, title = "超分服务器", onDismissRequest = { show.value = false }) {
             Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("USB 可填写 127.0.0.1。Tailscale 填写 tailnet IP 或 MagicDNS 名称。")
-                TextField(value = host, onValueChange = { host = it }, label = "Mac 地址", singleLine = true)
+                Text("输入 Mac 或 RTX 主机地址。Mac USB 可填写 127.0.0.1。Tailscale 支持 tailnet IP 或 MagicDNS 名称。")
+                TextField(value = host, onValueChange = { host = it }, label = "服务器地址", singleLine = true)
                 TextField(value = port, onValueChange = { port = it }, label = "端口", singleLine = true)
-                TextField(value = pin, onValueChange = { pin = it }, label = "Mac 证书 SHA-256", singleLine = true)
+                TextField(value = pin, onValueChange = { pin = it }, label = "证书 SHA-256", singleLine = true)
                 TextField(
                     value = secret, onValueChange = { secret = it }, label = "配对密钥", singleLine = true,
                     visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation(),
                 )
-                OptionRow("Mac 输入上限", "${profile}p", profiles.map { "${it}p" },
+                OptionRow("远程输入上限", "${profile}p", profiles.map { "${it}p" },
                     profiles.indexOf(profile).coerceAtLeast(0)) { profile = profiles[it] }
                 TextField(value = upload, onValueChange = { upload = it }, label = "上传 Mbps（留空自动）", singleLine = true)
                 TextField(value = download, onValueChange = { download = it }, label = "回传 Mbps（留空自动）", singleLine = true)

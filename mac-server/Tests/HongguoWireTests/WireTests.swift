@@ -22,6 +22,23 @@ final class WireTests: XCTestCase {
         XCTAssertThrowsError(try Wire.Start(payload(540, fps: 60)))
     }
 
+    func testStandardRtxSelectionsAreSharedWithTheRtxServer() throws {
+        let tiers: [(UInt32, Wire.Model)] = [(5, .rtxMedium), (6, .rtxHigh), (7, .rtxUltra)]
+        var upload = Data()
+        upload.appendBigEndian(UInt64(1))
+        upload.appendBigEndian(UInt64(0))
+        upload.appendBigEndian(UInt64(123))
+        upload.append(contentsOf: [1, 0, 0x44])
+        let frame = try Wire.Frame(upload)
+        for (id, model) in tiers {
+            var start = Data()
+            for field in [2, id, 540, 960, 1080, 1920, 30, 24_000_000] { start.appendBigEndian(field) }
+            XCTAssertEqual(try Wire.Start(start).model, model)
+            let returned = try Wire.Frame(frame.replacingVideo(Data([0x55]), key: true, model: model))
+            XCTAssertEqual(returned.model, UInt8(id))
+        }
+    }
+
     func testReturnedFrameKeepsPhoneClockAndActualModel() throws {
         var metadata = Data()
         metadata.appendBigEndian(UInt64(4))

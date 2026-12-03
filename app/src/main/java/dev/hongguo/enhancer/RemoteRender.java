@@ -68,11 +68,11 @@ final class RemoteRender implements AutoCloseable {
             failed(now, session.failure(), true);
         }
         if (session != null && !session.connected() && now - attemptAt > CONNECT_TIMEOUT_NS) {
-            failed(now, "Mac 连接或模型预热超时", false);
+            failed(now, "超分服务器连接或模型预热超时", false);
         }
         if (session != null && streamingSince > 0
                 && now - Math.max(streamingSince, lastFrameAt) > FRAME_TIMEOUT_NS) {
-            failed(now, "未收到满足低缓冲时限的 Mac 画面", false);
+            failed(now, "未收到满足低缓冲时限的远程画面", false);
         }
         RemoteSession.Spec spec = spec(settings, source, output, nominalInterval);
         if (session != null && !session.spec().equals(spec)) reset();
@@ -114,7 +114,7 @@ final class RemoteRender implements AutoCloseable {
                     deferLocalUntil(now + WAIT_NS);
                     if (now - lastLog >= 5_000_000_000L) {
                         lastLog = now;
-                        Diagnostics.info("Mac " + frame.algorithm().label + " " + spec.input() + " → " + spec.output()
+                        Diagnostics.info(frame.algorithm().label + " " + spec.input() + " → " + spec.output()
                                 + " codec=" + (session.usingHevc() ? "HEVC" : "H.264")
                                 + " captureToRenderMs=" + ((now - frame.captureNs()) / 1_000_000));
                     }
@@ -127,8 +127,8 @@ final class RemoteRender implements AutoCloseable {
             }
             return now < waitUntil ? Decision.WAIT : showLocal();
         } catch (RuntimeException failure) {
-            Diagnostics.warning("Mac 视频输出不可用", failure);
-            failed(now, "Mac 视频输出不可用", true);
+            Diagnostics.warning("远程视频输出不可用", failure);
+            failed(now, "远程视频输出不可用", true);
             return showLocal();
         }
     }
@@ -191,12 +191,7 @@ final class RemoteRender implements AutoCloseable {
         limit = Math.min(limit, 4096d / Math.max(target.width(), target.height()));
         Resolution.Size output = even(Resolution.scale(target, limit));
         int fps = interval <= 0 ? 30 : Math.max(10, Math.min(30, (int) Math.round(1_000_000_000d / interval)));
-        int model = switch (settings.model()) {
-            case REMOTE_RTX -> RemoteWire.RTX;
-            case REMOTE_APPLE -> RemoteWire.APPLE;
-            case REMOTE_DIRECT -> RemoteWire.PASSTHROUGH;
-            default -> RemoteWire.AUTOMATIC;
-        };
+        int model = settings.model().remoteModel();
         int upload = settings.remote().upload() > 0 ? settings.remote().upload() : profile <= 360 ? 8 : profile <= 540 ? 12 : 15;
         int download = settings.remote().download() > 0 ? settings.remote().download() : profile <= 360 ? 15 : profile <= 540 ? 24 : 30;
         return new RemoteSession.Spec(input, output, fps, model, upload, download);
