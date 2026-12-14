@@ -137,12 +137,16 @@ final class Inference {
 
     private let path: Path
     private let output: PixelPool
+    private let width: Int
+    private let height: Int
     private let ci: CIContext
     private let color = CGColorSpace(name: CGColorSpace.itur_709)!
     let model: Wire.Model
 
     init(_ spec: Wire.Start, models: Models, model requested: Wire.Model? = nil) throws {
         guard let gpu = MTLCreateSystemDefaultDevice() else { throw Wire.Failure("Metal GPU unavailable") }
+        width = spec.outputWidth
+        height = spec.outputHeight
         ci = CIContext(mtlDevice: gpu, options: [.cacheIntermediates: false])
         output = try PixelPool([
             kCVPixelBufferWidthKey as String: spec.outputWidth,
@@ -204,13 +208,12 @@ final class Inference {
         case .passthrough:
             result = pixel
         }
-        let target = try output.next()
-        if CVPixelBufferGetWidth(result) == CVPixelBufferGetWidth(target),
-           CVPixelBufferGetHeight(result) == CVPixelBufferGetHeight(target),
+        if CVPixelBufferGetWidth(result) == width, CVPixelBufferGetHeight(result) == height,
            CVPixelBufferGetPixelFormatType(result) == kCVPixelFormatType_32BGRA {
             tagSDR(result)
             return result
         }
+        let target = try output.next()
         render(result, target)
         return target
     }

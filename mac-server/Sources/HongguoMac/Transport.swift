@@ -179,6 +179,18 @@ final class Transport {
             }
         }
         try socket.send(random)
+        // A paired client must claim its one-use ticket promptly. A stalled
+        // control connection must not monopolize the single playback slot.
+        DispatchQueue.global().asyncAfter(deadline: .now() + 10) { [weak self, weak socket] in
+            guard let self, let socket else { return }
+            let expired = self.lock.withLock {
+                guard self.control === socket, self.ticket != nil else { return false }
+                self.ticket = nil
+                self.control = nil
+                return true
+            }
+            if expired { socket.close() }
+        }
         _ = try socket.read(1, timeout: nil)
     }
 

@@ -1,6 +1,7 @@
 // Reconstructed from NVIDIA's FP16 tensor tables. The residual graph operations
 // are adapted from MLX-DLSS's VideoSuperResolution.swift (Apache-2.0).
 import CryptoKit
+import DLSSMLX
 import Foundation
 import HongguoWire
 import MLX

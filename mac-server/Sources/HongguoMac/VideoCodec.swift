@@ -13,13 +13,7 @@ func check(_ status: OSStatus, _ operation: String) throws {
 }
 
 private func description(codec: Wire.Codec, parameters: Data) throws -> CMVideoFormatDescription {
-    let units = try Wire.annexUnits(parameters).filter { unit in
-        guard let first = unit.first else { return false }
-        return codec == .hevc ? (32...34).contains((first >> 1) & 63) : (7...8).contains(first & 31)
-    }.map { $0 as NSData }
-    guard units.count >= (codec == .hevc ? 3 : 2) else {
-        throw Wire.Failure("Missing codec parameter sets")
-    }
+    let units = try Wire.parameterSets(parameters, codec: codec).map { $0 as NSData }
     let pointers = units.map { $0.bytes.assumingMemoryBound(to: UInt8.self) }
     let sizes = units.map(\.length)
     var format: CMFormatDescription?
@@ -66,8 +60,10 @@ private func sampleBuffer(bytes: Data, format: CMVideoFormatDescription, time: C
 final class VideoDecoder {
     private let format: CMVideoFormatDescription
     private let session: VTDecompressionSession
+    private let fps: Int32
 
     init(spec: Wire.Start, parameters: Data) throws {
+        fps = Int32(spec.fps)
         format = try description(codec: spec.codec, parameters: parameters)
         let dimensions = CMVideoFormatDescriptionGetDimensions(format)
         guard dimensions.width == spec.inputWidth, dimensions.height == spec.inputHeight else {
@@ -91,7 +87,7 @@ final class VideoDecoder {
     deinit { VTDecompressionSessionInvalidate(session) }
 
     func decode(_ frame: Wire.Frame) throws -> CVPixelBuffer? {
-        let time = CMTime(value: Int64(clamping: frame.sequence), timescale: 30)
+        let time = CMTime(value: Int64(clamping: frame.sequence), timescale: fps)
         let sample = try sampleBuffer(bytes: Wire.lengthPrefixed(frame.bytes), format: format, time: time)
         let gate = DispatchSemaphore(value: 0)
         var decoded: CVPixelBuffer?

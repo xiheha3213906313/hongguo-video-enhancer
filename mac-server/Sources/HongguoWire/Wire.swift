@@ -141,6 +141,23 @@ public enum Wire {
         return units
     }
 
+    public static func parameterSets(_ parameters: Data, codec: Codec) throws -> [Data] {
+        let required: [UInt8] = codec == .hevc ? [32, 33, 34] : [7, 8]
+        var sets: [UInt8: Data] = [:]
+        for unit in try annexUnits(parameters) {
+            guard let first = unit.first, first & 0x80 == 0,
+                  unit.count > (codec == .hevc ? 2 : 1) else {
+                throw Failure("Invalid codec parameter NAL")
+            }
+            let type = codec == .hevc ? (first >> 1) & 63 : first & 31
+            if required.contains(type) { sets[type] = unit }
+        }
+        return try required.map { type in
+            guard let set = sets[type] else { throw Failure("Missing codec parameter set \(type)") }
+            return set
+        }
+    }
+
     public static func lengthPrefixed(_ annexB: Data) throws -> Data {
         var result = Data()
         for unit in try annexUnits(annexB) {

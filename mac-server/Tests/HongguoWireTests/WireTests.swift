@@ -3,6 +3,45 @@ import HongguoWire
 import XCTest
 
 final class WireTests: XCTestCase {
+    func testParameterSetsAreCompleteAndOrdered() throws {
+        let avc = Data([0,0,1,0x68,2,0,0,0,1,0x67,3,0,0,1,0x06,4])
+        XCTAssertEqual(try Wire.parameterSets(avc, codec: .avc), [Data([0x67,3]), Data([0x68,2])])
+        let hevc = Data([0,0,1,0x42,1,2,0,0,0,1,0x44,1,3,0,0,1,0x40,1,1])
+        XCTAssertEqual(try Wire.parameterSets(hevc, codec: .hevc),
+                       [Data([0x40,1,1]), Data([0x42,1,2]), Data([0x44,1,3])])
+        let repeatedSPS = Data([0,0,1,0x67,2,0,0,1,0x67,3])
+        XCTAssertThrowsError(try Wire.parameterSets(repeatedSPS, codec: .avc))
+        XCTAssertThrowsError(try Wire.parameterSets(hevc.dropLast(1), codec: .hevc))
+        XCTAssertThrowsError(try Wire.parameterSets(avc, codec: .hevc))
+    }
+
+    func testRejectsTruncatedNALsAndOverLimitPackets() throws {
+        for data in [Data(), Data([0,0,1]), Data([1,0,0,1,7]), Data([0,0,1,0,0,1,7])] {
+            XCTAssertThrowsError(try Wire.annexUnits(data))
+        }
+        XCTAssertThrowsError(try Wire.annexB(Data([0,0,0,0,0])))
+        XCTAssertThrowsError(try Wire.packet(.config, Data(count: Wire.maxControl)))
+        XCTAssertThrowsError(try Wire.packet(.frame, Data(count: Wire.maxPacket)))
+        XCTAssertEqual(try Wire.packet(.ready), Data([0,0,0,1,4]))
+        let slice = Data([7,8,0,0,0,2,0x67,2]).dropFirst(2)
+        XCTAssertEqual(try Wire.annexB(slice), Data([0,0,0,1,0x67,2]))
+    }
+
+    func testFrameMetadataMustBeCompleteAndWellFormed() throws {
+        var data = Data([0xff])
+        data.appendBigEndian(UInt64(1))
+        data.appendBigEndian(UInt64(0))
+        data.appendBigEndian(UInt64(41))
+        data.append(contentsOf: [1, 0, 0x65])
+        XCTAssertEqual(try Wire.Frame(data.dropFirst()).captureNs, 41)
+        XCTAssertThrowsError(try Wire.Frame(data.dropFirst().dropLast()))
+        data[25] = 2
+        XCTAssertThrowsError(try Wire.Frame(data.dropFirst()))
+        data[25] = 1
+        data[24] = 0
+        XCTAssertThrowsError(try Wire.Frame(data.dropFirst()))
+    }
+
     func testTranscodesAnnexBWithMixedPrefixes() throws {
         let annex = Data([0,0,1,0x67,0x11,0,0,0,1,0x68,0x22])
         let length = try Wire.lengthPrefixed(annex)
