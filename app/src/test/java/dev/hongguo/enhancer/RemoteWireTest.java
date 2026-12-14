@@ -13,14 +13,49 @@ public class RemoteWireTest {
     @Test public void packetAndMagicMatchProtocol() throws Exception {
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(bytes);
-        RemoteWire.hello(out, RemoteWire.MEDIA, new byte[]{0x41, 0x42});
-        assertArrayEquals(new byte[]{0x48, 0x47, 0x53, 0x52, 1, 2, 0x41, 0x42}, bytes.toByteArray());
+        byte[] ticket = new byte[16];
+        ticket[0] = 0x41;
+        ticket[15] = 0x42;
+        RemoteWire.hello(out, RemoteWire.MEDIA, ticket);
+        assertArrayEquals(new byte[]{0x48, 0x47, 0x53, 0x52, 1, 2, 0x41, 0, 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 0x42}, bytes.toByteArray());
         bytes.reset();
         RemoteWire.write(out, RemoteWire.CONFIG, new byte[]{0x67, 0x68});
         assertArrayEquals(new byte[]{0, 0, 0, 3, 2, 0x67, 0x68}, bytes.toByteArray());
         RemoteWire.Packet packet = RemoteWire.read(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
         assertEquals(RemoteWire.CONFIG, packet.type());
         assertArrayEquals(new byte[]{0x67, 0x68}, packet.payload());
+    }
+
+    @Test public void rejectsOversizedControlWritesAndMalformedHellosBeforeWriting() {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        DataOutputStream out = new DataOutputStream(bytes);
+        assertThrows(IOException.class, () -> RemoteWire.hello(out, RemoteWire.CONTROL, new byte[16]));
+        assertThrows(IOException.class, () -> RemoteWire.hello(out, RemoteWire.MEDIA, new byte[32]));
+        assertThrows(IOException.class, () -> RemoteWire.write(out, RemoteWire.CONFIG, new byte[65536]));
+        assertThrows(IOException.class, () -> RemoteWire.write(out, 6, new byte[2]));
+        assertEquals(0, bytes.size());
+    }
+
+    @Test public void codecDataOrdersAndSeparatesAndroidParameterBuffers() throws IOException {
+        byte[] avc = {0,0,1,0x68,2,0,0,0,1,0x67,3,0,0,1,0x06,4};
+        byte[][] avcData = RemoteWire.codecData(avc, RemoteWire.AVC);
+        assertEquals(2, avcData.length);
+        assertArrayEquals(new byte[]{0,0,0,1,0x67,3}, avcData[0]);
+        assertArrayEquals(new byte[]{0,0,0,1,0x68,2}, avcData[1]);
+        byte[] hevc = {0,0,1,0x42,1,2,0,0,0,1,0x44,1,3,0,0,1,0x40,1,1};
+        byte[][] hevcData = RemoteWire.codecData(hevc, RemoteWire.HEVC);
+        assertEquals(1, hevcData.length);
+        assertArrayEquals(new byte[]{0,0,0,1,0x40,1,1,0,0,0,1,0x42,1,2,0,0,0,1,0x44,1,3}, hevcData[0]);
+    }
+
+    @Test public void rejectsRepeatedMissingAndTruncatedParameters() {
+        byte[] repeated = {0,0,1,0x67,2,0,0,1,0x67,3};
+        assertThrows(IOException.class, () -> RemoteWire.codecData(repeated, RemoteWire.AVC));
+        assertThrows(IOException.class, () -> RemoteWire.codecData(repeated, RemoteWire.HEVC));
+        assertThrows(IOException.class, () -> RemoteWire.codecData(new byte[]{0,0,1}, RemoteWire.HEVC));
+        assertThrows(IOException.class, () -> RemoteWire.codecData(new byte[]{1,0,0,1,7}, RemoteWire.AVC));
+        assertThrows(IllegalArgumentException.class, () -> RemoteWire.hex("１２", 1));
     }
 
     @Test public void boundsInvalidPacketsBeforeAllocating() {

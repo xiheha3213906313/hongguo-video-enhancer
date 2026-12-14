@@ -15,9 +15,10 @@ import static android.opengl.GLES30.glDeleteTextures;
 
 final class RemoteRender implements AutoCloseable {
     static final int EGL_RECORDABLE_ANDROID = 0x3142;
-    private static final long WAIT_NS = RemoteSession.MAX_FRAME_AGE_NS;
+    private static final long WAIT_NS = RemoteFrames.MAX_AGE_NS;
     private static final long RETRY_NS = 2_000_000_000L;
-    private static final long CONNECT_TIMEOUT_NS = 12_000_000_000L;
+    // Automatic mode may warm up two Mac models for 11 seconds each. Keep rendering locally.
+    private static final long CONNECT_TIMEOUT_NS = 30_000_000_000L;
     private static final long FRAME_TIMEOUT_NS = 1_500_000_000L;
 
     record Decision(VideoAlgorithm algorithm, Resolution.Size size, long ptsUs, boolean waiting) {
@@ -74,7 +75,7 @@ final class RemoteRender implements AutoCloseable {
                 && now - Math.max(streamingSince, lastFrameAt) > FRAME_TIMEOUT_NS) {
             failed(now, "未收到满足低缓冲时限的远程画面", false);
         }
-        RemoteSession.Spec spec = spec(settings, source, output, nominalInterval);
+        RemoteSpec spec = spec(settings, source, output, nominalInterval);
         if (session != null && !session.spec().equals(spec)) reset();
         if (spec == null || now < retryAt) return showLocal();
         try {
@@ -98,7 +99,7 @@ final class RemoteRender implements AutoCloseable {
                             spec.input(), captured);
                 }
             }
-            RemoteSession.Frame frame = null;
+            RemoteFrames.Frame frame = null;
             if (pendingTexture) {
                 pendingTexture = false;
                 returnedTexture.updateTexImage();
@@ -127,6 +128,8 @@ final class RemoteRender implements AutoCloseable {
             }
             return now < waitUntil ? Decision.WAIT : showLocal();
         } catch (RuntimeException failure) {
+            // Never draw the fallback into the encoder if EGL lost the display window.
+            if (!screen.equals(eglGetCurrentSurface(EGL_DRAW))) throw failure;
             Diagnostics.warning("远程视频输出不可用", failure);
             failed(now, "远程视频输出不可用", true);
             return showLocal();
@@ -144,7 +147,7 @@ final class RemoteRender implements AutoCloseable {
         handler.postDelayed(deadline, Math.max(1, (until - System.nanoTime() + 999_999) / 1_000_000));
     }
 
-    private RemoteSession begin(RemoteSession.Spec spec) {
+    private RemoteSession begin(RemoteSpec spec) {
         long id = ++streamId;
         returnedOes = GlPipeline.texture(GlPipeline.EXTERNAL);
         returnedTexture = new SurfaceTexture(returnedOes);
@@ -172,7 +175,10 @@ final class RemoteRender implements AutoCloseable {
         }
         try {
             pipeline.presentDecoded(oes, matrix, source, input);
-            EGLExt.eglPresentationTimeANDROID(display, uploadSurface, captured);
+            // Use the same integer microsecond clock that MediaCodec returns.
+            if (!EGLExt.eglPresentationTimeANDROID(display, uploadSurface, captured / 1000 * 1000)) {
+                throw new IllegalStateException("无法设置上传帧时间戳");
+            }
             if (!eglSwapBuffers(display, uploadSurface)) {
                 throw new IllegalStateException("EGL 上传失败 0x" + Integer.toHexString(eglGetError()));
             }
@@ -183,22 +189,10 @@ final class RemoteRender implements AutoCloseable {
         }
     }
 
-    private RemoteSession.Spec spec(Settings settings, Resolution.Size source, Resolution.Size target, long interval) {
+    private RemoteSpec spec(Settings settings, Resolution.Size source, Resolution.Size target, long interval) {
         int profile = Math.min(settings.remote().profile(), maximumProfile);
-        if (profile < 128 || source.shortEdge() < 2 || target.shortEdge() < 2) return null;
-        Resolution.Size input = even(Resolution.scale(source, Math.min(1, (double) profile / source.shortEdge())));
-        double limit = Math.min(1, 2d * profile / target.shortEdge());
-        limit = Math.min(limit, 4096d / Math.max(target.width(), target.height()));
-        Resolution.Size output = even(Resolution.scale(target, limit));
-        int fps = interval <= 0 ? 30 : Math.max(10, Math.min(30, (int) Math.round(1_000_000_000d / interval)));
-        int model = settings.model().remoteModel();
-        int upload = settings.remote().upload() > 0 ? settings.remote().upload() : profile <= 360 ? 8 : profile <= 540 ? 12 : 15;
-        int download = settings.remote().download() > 0 ? settings.remote().download() : profile <= 360 ? 15 : profile <= 540 ? 24 : 30;
-        return new RemoteSession.Spec(input, output, fps, model, upload, download);
-    }
-
-    private static Resolution.Size even(Resolution.Size size) {
-        return new Resolution.Size(Math.max(2, size.width() & ~1), Math.max(2, size.height() & ~1));
+        return RemoteSpec.plan(source, target, interval, settings.model().remoteModel(), profile,
+                settings.remote().upload(), settings.remote().download());
     }
 
     private void failed(long now, String reason, boolean tryAvc) {
@@ -227,7 +221,7 @@ final class RemoteRender implements AutoCloseable {
         returnedTexture = null;
         returnedOes = 0;
         pendingTexture = false;
-        streamingSince = lastFrameAt = waitUntil = lastPresented = lastLocal = 0;
+        streamingSince = lastFrameAt = waitUntil = lastHandover = lastPresented = lastLocal = 0;
     }
 
     @Override public void close() { reset(); }

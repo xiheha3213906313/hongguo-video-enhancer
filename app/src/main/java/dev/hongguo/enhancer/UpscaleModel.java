@@ -9,7 +9,7 @@ enum UpscaleModel {
     REMOTE_RTX(5, "NVIDIA RTX VSR 1.8.2 · Mode 16 · Mac"),
     REMOTE_APPLE(6, "Apple VideoToolbox 低延迟超分 · Mac"),
     REMOTE_AUTO(7, "自动选择 Mac 模型"),
-    REMOTE_DIRECT(8, "直通 · Mac（诊断）"),
+    REMOTE_DIRECT(8, "远程直通（诊断）"),
     REMOTE_RTX_MEDIUM(9, "NVIDIA RTX VSR Medium（Mode 2）"),
     REMOTE_RTX_HIGH(10, "NVIDIA RTX VSR High（Mode 3）"),
     REMOTE_RTX_ULTRA(11, "NVIDIA RTX VSR Ultra（Mode 4）");

@@ -27,25 +27,17 @@ import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.concurrent.ArrayBlockingQueue;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 
-final class RemoteSession implements AutoCloseable {
-    static final long MAX_FRAME_AGE_NS = 100_000_000L;
-    private static final int IN_FLIGHT = 4;
+import dev.hongguo.enhancer.RemoteFrames.Frame;
+import static dev.hongguo.enhancer.RemoteFrames.IN_FLIGHT;
 
-    record Spec(Resolution.Size input, Resolution.Size output, int fps, int model,
-                int uploadMbps, int downloadMbps) {}
-    record Frame(long sequence, long ptsUs, long captureNs, int flags, int model) {
-        VideoAlgorithm algorithm() {
-            return VideoAlgorithm.forRemoteModel(model);
-        }
-    }
+final class RemoteSession implements AutoCloseable {
     private record Encoded(Frame frame, byte[] data) {}
 
     private final Context app;
-    private final Spec spec;
+    private final RemoteSpec spec;
     private final Surface decoderSurface;
     private final Runnable changed;
     private final HandlerThread codecThread = new HandlerThread("HongguoSR-Codecs");
@@ -53,8 +45,7 @@ final class RemoteSession implements AutoCloseable {
     private final AtomicBoolean closed = new AtomicBoolean();
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicInteger incomingCount = new AtomicInteger();
-    private final Map<Long, Frame> submitted = new ConcurrentHashMap<>();
-    private final Map<Long, Frame> readyFrames = new LinkedHashMap<>();
+    private final RemoteFrames frames = new RemoteFrames();
     private final ArrayBlockingQueue<RemoteWire.Packet> outgoing = new ArrayBlockingQueue<>(IN_FLIGHT);
     private final ArrayDeque<Integer> decoderInputs = new ArrayDeque<>();
     private final ArrayDeque<Encoded> decoderQueue = new ArrayDeque<>();
@@ -68,11 +59,10 @@ final class RemoteSession implements AutoCloseable {
     private MediaCodec encoder;
     private MediaCodec decoder;
     private volatile int codec;
-    private long sequence;
-    private long lastInputNs;
+    private byte[] uploadConfig;
     private final boolean avcOnly;
 
-    RemoteSession(Context app, Spec spec, Surface decoderSurface, boolean avcOnly, Runnable changed) {
+    RemoteSession(Context app, RemoteSpec spec, Surface decoderSurface, boolean avcOnly, Runnable changed) {
         this.app = app;
         this.spec = spec;
         this.decoderSurface = decoderSurface;
@@ -97,39 +87,28 @@ final class RemoteSession implements AutoCloseable {
         try {
             bound = app.bindService(new Intent().setClassName(BuildConfig.APPLICATION_ID,
                     RemoteTransportService.class.getName()), connection, Context.BIND_AUTO_CREATE);
-            if (!bound) fail("无法启动 超分服务器连接服务", null);
+            if (!bound) fail("无法启动超分服务器连接服务", null);
         } catch (RuntimeException denied) {
-            fail("无法访问 超分服务器连接服务", denied);
+            fail("无法访问超分服务器连接服务", denied);
         }
     }
 
-    Spec spec() { return spec; }
+    RemoteSpec spec() { return spec; }
     Surface inputSurface() { return ready && !closed.get() ? encoderSurface : null; }
     String failure() { return failure; }
     boolean usingHevc() { return codec == RemoteWire.HEVC; }
     boolean connected() { return ready; }
 
     boolean enqueueInput(long captured, long ptsUs) {
-        if (!ready || closed.get() || captured - lastInputNs < 900_000_000L / spec.fps()) return false;
-        submitted.values().removeIf(frame -> captured - frame.captureNs() > 500_000_000L);
-        if (submitted.size() >= IN_FLIGHT) return false;
-        lastInputNs = captured;
-        submitted.put(captured / 1000, new Frame(++sequence, ptsUs, captured, 0, 0));
-        return true;
+        return ready && !closed.get() && frames.submit(captured, ptsUs, spec.fps());
     }
 
-    Frame takeFrame(long timestamp) {
-        synchronized (readyFrames) {
-            Frame frame = readyFrames.get(timestamp);
-            readyFrames.entrySet().removeIf(entry -> entry.getKey() <= timestamp);
-            return frame;
-        }
-    }
+    Frame takeFrame(long timestamp) { return frames.take(timestamp); }
 
     private void exchange(IRemoteTransport transport) {
         try {
             ParcelFileDescriptor opened = transport.open();
-            if (opened == null) throw new IOException("请在模块设置中完成 超分服务器配对，或等待上一会话结束");
+            if (opened == null) throw new IOException("请在模块设置中完成超分服务器配对，或等待上一会话结束");
             synchronized (this) {
                 if (closed.get()) {
                     RemoteTransportService.closePipe(opened);
@@ -141,6 +120,7 @@ final class RemoteSession implements AutoCloseable {
             Thread writer = new Thread(this::write, "HongguoSR-MediaWriter");
             writer.start();
             DataInputStream in = new DataInputStream(new FileInputStream(opened.getFileDescriptor()));
+            boolean configured = false;
             while (!closed.get()) {
                 RemoteWire.Packet packet = RemoteWire.read(in);
                 switch (packet.type()) {
@@ -149,16 +129,16 @@ final class RemoteSession implements AutoCloseable {
                         ready = true;
                         changed.run();
                     }
-                    case RemoteWire.CONFIG -> postDecode(() -> prepareDecoder(packet.payload()));
+                    case RemoteWire.CONFIG -> {
+                        if (!ready || configured || packet.payload().length == 0) {
+                            throw new IOException("就绪消息缺失或回传配置意外变化");
+                        }
+                        configured = true;
+                        postDecode(() -> prepareDecoder(packet.payload()));
+                    }
                     case RemoteWire.FRAME -> {
-                        ByteBuffer data = ByteBuffer.wrap(packet.payload());
-                        if (data.remaining() <= RemoteWire.META_SIZE) throw new IOException("空回传帧");
-                        Frame frame = new Frame(data.getLong(), data.getLong(), data.getLong(),
-                                data.get() & 255, data.get() & 255);
-                        if (frame.algorithm() == null || (spec.model() != RemoteWire.AUTOMATIC && frame.model() != spec.model())
-                                || frame.captureNs() <= 0
-                                || frame.captureNs() > System.nanoTime() || frame.sequence() <= 0
-                                || frame.flags() > 1) throw new IOException("无效的回传帧元数据");
+                        if (!configured) throw new IOException("回传缺少视频配置");
+                        Frame frame = frames.receive(packet.payload(), spec.model(), System.nanoTime());
                         byte[] accessUnit = Arrays.copyOfRange(packet.payload(), RemoteWire.META_SIZE,
                                 packet.payload().length);
                         postDecode(() -> {
@@ -169,7 +149,7 @@ final class RemoteSession implements AutoCloseable {
                     }
                     case RemoteWire.ERROR -> throw new IOException(new String(packet.payload(),
                             0, Math.min(200, packet.payload().length), StandardCharsets.UTF_8));
-                    default -> throw new IOException("未知的 超分服务器消息");
+                    default -> throw new IOException("未知的超分服务器消息");
                 }
             }
         } catch (Exception failure) {
@@ -180,7 +160,7 @@ final class RemoteSession implements AutoCloseable {
     private interface DecoderTask { void run() throws IOException; }
 
     private void postDecode(DecoderTask task) throws IOException {
-        if (incomingCount.incrementAndGet() > IN_FLIGHT || !codecs.post(() -> {
+        if (incomingCount.incrementAndGet() > IN_FLIGHT + 1 || !codecs.post(() -> {
             try {
                 if (!closed.get()) task.run();
             } catch (RuntimeException | IOException failure) {
@@ -225,11 +205,7 @@ final class RemoteSession implements AutoCloseable {
                 if (!supportsDecoder(RemoteWire.AVC)) throw new IOException("没有可用的硬件回传解码器");
                 openEncoder(RemoteWire.AVC);
             }
-            ByteBuffer config = ByteBuffer.allocate(32);
-            config.putInt(codec).putInt(spec.model()).putInt(spec.input().width()).putInt(spec.input().height())
-                    .putInt(spec.output().width()).putInt(spec.output().height()).putInt(spec.fps())
-                    .putInt(spec.downloadMbps() * 1_000_000);
-            send(RemoteWire.START, config.array());
+            send(RemoteWire.START, spec.start(codec));
             encoder.start();
         } catch (IOException | RuntimeException unavailable) {
             fail("手机硬件编解码不可用", unavailable);
@@ -257,9 +233,10 @@ final class RemoteSession implements AutoCloseable {
             @Override public void onInputBufferAvailable(MediaCodec codec, int index) {}
             @Override public void onOutputBufferAvailable(MediaCodec source, int index, MediaCodec.BufferInfo info) {
                 try {
-                    Frame frame = submitted.remove(info.presentationTimeUs);
-                    if (frame == null || info.size <= 0
-                            || (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0 || closed.get()) return;
+                    // Codec configuration can share a timestamp with the first keyframe.
+                    if (source != encoder || info.size <= 0 || closed.get()) return;
+                    boolean configBuffer = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
+                    if (configBuffer && uploadConfig != null) return;
                     if (info.size > RemoteWire.MAX_PACKET - RemoteWire.META_SIZE - 1) {
                         throw new IOException("上传视频帧过大");
                     }
@@ -269,11 +246,14 @@ final class RemoteSession implements AutoCloseable {
                     buffer.position(info.offset);
                     buffer.get(bytes);
                     byte[] unit = RemoteWire.annexB(bytes);
-                    ByteBuffer payload = ByteBuffer.allocate(RemoteWire.META_SIZE + unit.length);
-                    payload.putLong(frame.sequence()).putLong(frame.ptsUs()).putLong(frame.captureNs());
-                    payload.put((byte) ((info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) == 0 ? 0 : 1));
-                    payload.put((byte) 0).put(unit);
-                    send(RemoteWire.FRAME, payload.array());
+                    if (configBuffer) {
+                        configureUpload(unit);
+                        return;
+                    }
+                    if (uploadConfig == null) throw new IOException("首帧之前没有上传编码参数");
+                    Frame frame = frames.encoded(info.presentationTimeUs,
+                            (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0);
+                    send(RemoteWire.FRAME, frame.withVideo(unit));
                 } catch (IOException | RuntimeException invalid) {
                     fail("手机上传编码失败", invalid);
                 } finally {
@@ -281,6 +261,7 @@ final class RemoteSession implements AutoCloseable {
                 }
             }
             @Override public void onOutputFormatChanged(MediaCodec codec, MediaFormat format) {
+                if (codec != encoder || closed.get()) return;
                 try {
                     ByteArrayOutputStream parameters = new ByteArrayOutputStream();
                     for (String key : new String[]{"csd-0", "csd-1", "csd-2"}) {
@@ -291,10 +272,7 @@ final class RemoteSession implements AutoCloseable {
                         byte[] unit = RemoteWire.annexB(bytes);
                         parameters.write(unit, 0, unit.length);
                     }
-                    if (parameters.size() == 0 || parameters.size() >= RemoteWire.MAX_CONFIG) {
-                        throw new IOException("缺少上传编码参数");
-                    }
-                    send(RemoteWire.CONFIG, parameters.toByteArray());
+                    if (parameters.size() != 0) configureUpload(parameters.toByteArray());
                 } catch (IOException | RuntimeException invalid) {
                     fail("手机上传编码配置无效", invalid);
                 }
@@ -305,6 +283,14 @@ final class RemoteSession implements AutoCloseable {
         }, codecs);
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
         encoderSurface = encoder.createInputSurface();
+    }
+
+    private void configureUpload(byte[] config) throws IOException {
+        if (config.length == 0 || config.length >= RemoteWire.MAX_CONFIG) throw new IOException("上传编码参数大小无效");
+        if (Arrays.equals(uploadConfig, config)) return;
+        if (uploadConfig != null) throw new IOException("上传编码配置变化，需要重新连接");
+        uploadConfig = config;
+        send(RemoteWire.CONFIG, config);
     }
 
     private boolean supportsDecoder(int choice) {
@@ -318,13 +304,9 @@ final class RemoteSession implements AutoCloseable {
         String name = hardwareCodec(mime, spec.output(), spec.fps(), false);
         if (name == null) throw new IOException("没有可用的回传解码器");
         MediaFormat format = MediaFormat.createVideoFormat(mime, spec.output().width(), spec.output().height());
-        if (codec == RemoteWire.AVC) {
-            int pps = avcPps(config);
-            if (pps < 1) throw new IOException("缺少回传 AVC 参数");
-            format.setByteBuffer("csd-0", ByteBuffer.wrap(Arrays.copyOf(config, pps)));
-            format.setByteBuffer("csd-1", ByteBuffer.wrap(Arrays.copyOfRange(config, pps, config.length)));
-        } else {
-            format.setByteBuffer("csd-0", ByteBuffer.wrap(config));
+        byte[][] parameters = RemoteWire.codecData(config, codec);
+        for (int i = 0; i < parameters.length; i++) {
+            format.setByteBuffer("csd-" + i, ByteBuffer.wrap(parameters[i]));
         }
         decoder = MediaCodec.createByCodecName(name);
         if (Build.VERSION.SDK_INT >= 30 && decoder.getCodecInfo().getCapabilitiesForType(mime)
@@ -342,17 +324,18 @@ final class RemoteSession implements AutoCloseable {
                 }
             }
             @Override public void onOutputBufferAvailable(MediaCodec source, int index, MediaCodec.BufferInfo info) {
+                if (source != decoder || (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0) {
+                    releaseOutput(source, index, false);
+                    return;
+                }
                 Frame frame = decoding.remove(info.presentationTimeUs);
-                if (frame == null || closed.get() || System.nanoTime() - frame.captureNs() > MAX_FRAME_AGE_NS) {
+                if (frame == null || closed.get() || System.nanoTime() - frame.captureNs() > RemoteFrames.MAX_AGE_NS) {
                     releaseOutput(source, index, false);
                     return;
                 }
                 try {
-                    synchronized (readyFrames) {
-                        if (readyFrames.size() >= IN_FLIGHT) readyFrames.remove(readyFrames.keySet().iterator().next());
-                        readyFrames.put(frame.captureNs(), frame);
-                    }
-                    source.releaseOutputBuffer(index, frame.captureNs());
+                    frames.release(frame);
+                    source.releaseOutputBuffer(index, (frame.captureNs() / 1000) * 1000);
                 } catch (RuntimeException lostSurface) {
                     fail("远程回传输出不可用", lostSurface);
                 }
@@ -377,17 +360,9 @@ final class RemoteSession implements AutoCloseable {
             buffer.put(unit.data());
             long pts = unit.frame().captureNs() / 1000;
             decoding.put(pts, unit.frame());
-            decoder.queueInputBuffer(index, 0, unit.data().length, pts, 0);
+            decoder.queueInputBuffer(index, 0, unit.data().length, pts,
+                    unit.frame().key() ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
         }
-    }
-
-    private static int avcPps(byte[] bytes) {
-        for (int i = 0; i + 4 < bytes.length; i++) {
-            if (bytes[i] != 0 || bytes[i + 1] != 0) continue;
-            int header = bytes[i + 2] == 1 ? i + 3 : bytes[i + 2] == 0 && bytes[i + 3] == 1 ? i + 4 : -1;
-            if (header >= 0 && (bytes[header] & 31) == 8) return i;
-        }
-        return -1;
     }
 
     private static String mime(int codec) { return codec == RemoteWire.HEVC ? "video/hevc" : "video/avc"; }

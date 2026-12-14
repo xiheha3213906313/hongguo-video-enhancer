@@ -16,7 +16,7 @@ enum VideoAlgorithm {
     IDENTITY("原尺寸", "原尺寸"),
     REMOTE_RTX("NVIDIA RTX VSR 1.8.2 · High Bitrate Low（Mode 16）· Mac", "RTX VSR 1.8.2 Mode 16"),
     REMOTE_APPLE("Apple VideoToolbox 低延迟超分 · Mac", "Apple VideoToolbox 超分"),
-    REMOTE_PASSTHROUGH("直通 · Mac", "直通 · Mac"),
+    REMOTE_PASSTHROUGH("远程直通（诊断）", "远程直通"),
     REMOTE_FALLBACK("FSR 1 · 手机", "FSR 1 · 手机"),
     REMOTE_RTX_MEDIUM("NVIDIA RTX VSR Medium（Mode 2）", "RTX VSR Medium（2）"),
     REMOTE_RTX_HIGH("NVIDIA RTX VSR High（Mode 3）", "RTX VSR High（3）"),
