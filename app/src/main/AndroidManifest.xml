@@ -3,7 +3,10 @@
     <queries>
         <package android:name="com.phoenix.read" />
     </queries>
-    <application android:label="红果视频增强" android:theme="@android:style/Theme.Material.Light.NoActionBar" android:allowBackup="false" android:supportsRtl="true">
+    <application android:label="红果视频增强" android:icon="@mipmap/ic_launcher"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar" android:supportsRtl="true"
+        android:allowBackup="false" android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules">
         <meta-data android:name="xposedmodule" android:value="true" />
         <meta-data android:name="xposeddescription" android:value="红果追剧页和推荐流的实时视频超分" />
         <meta-data android:name="xposedminversion" android:value="82" />

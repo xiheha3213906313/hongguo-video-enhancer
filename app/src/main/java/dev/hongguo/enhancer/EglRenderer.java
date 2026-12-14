@@ -36,6 +36,7 @@ final class EglRenderer {
         Context context();
         boolean canStream();
         Resolution.Size screen();
+        default Resolution.Size viewport() { return null; }
         Resolution.Size source();
         long nominalFrameInterval();
         int thermalStatus();
@@ -62,6 +63,9 @@ final class EglRenderer {
     private EGLSurface bootstrap = EGL_NO_SURFACE;
     private EGLSurface window = EGL_NO_SURFACE;
     private EGLConfig eglConfig;
+    private boolean initialized;
+    private boolean resizeAvailable = true;
+    private boolean bufferSizeChanged;
     private GlPipeline pipeline;
     private RemoteRender remote;
     private SurfaceTexture decoderTexture;
@@ -70,7 +74,7 @@ final class EglRenderer {
     private volatile boolean closed;
     private boolean started;
     private boolean firstFrame;
-    private boolean windowHasFrame;
+    private long firstFrameDeadline;
     private UpscaleModel renderingModel;
     private String fallback;
     private boolean lightFsr;
@@ -82,7 +86,7 @@ final class EglRenderer {
     private Resolution.Size reportedWindow;
     private List<Resolution.Size> reportedStages = List.of();
     private Resolution.Size surfaceLimit;
-    private boolean modelUnavailable;
+    private boolean sourceEstimated;
     private final Set<String> modelProblems = new LinkedHashSet<>();
     private long lastTextureTimestamp;
     private long interval = 33_333_333L;
@@ -109,7 +113,7 @@ final class EglRenderer {
         drawFrame(false);
     };
     private final Runnable checkFirstFrame = () -> {
-        if (!firstFrame && !closed && !modelUnavailable) fail("播放器启动后，模块未收到首帧", null);
+        if (!firstFrame && !closed) fail("播放器启动后，模块未能提交首帧", null);
     };
 
     EglRenderer(Surface destination, Settings settings, Output output, String apkPath, String session) {
@@ -126,7 +130,11 @@ final class EglRenderer {
     }
 
     Surface awaitInput() throws Exception {
-        return prepared.get(550, TimeUnit.MILLISECONDS);
+        return awaitInput(550);
+    }
+
+    Surface awaitInput(int timeoutMs) throws Exception {
+        return prepared.get(timeoutMs, TimeUnit.MILLISECONDS);
     }
 
     private void prepare() {
@@ -135,6 +143,7 @@ final class EglRenderer {
             display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
             require(display != EGL_NO_DISPLAY && eglInitialize(display, new int[2], 0, new int[2], 0),
                     "eglInitialize");
+            initialized = true;
             int[] attributes = {EGL_SURFACE_TYPE, EGL_WINDOW_BIT | EGL_PBUFFER_BIT,
                     EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR, EGL_RED_SIZE, 8,
                     EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 0, EGL_NONE};
@@ -172,7 +181,7 @@ final class EglRenderer {
             }
             oes = GlPipeline.texture(GlPipeline.EXTERNAL);
             decoderTexture = new SurfaceTexture(oes);
-            Resolution.Size size = output.source();
+            Resolution.Size size = Resolution.frameSize(output.source(), output.viewport(), output.screen(), false);
             if (size != null) decoderTexture.setDefaultBufferSize(size.width(), size.height());
             decoderTexture.setOnFrameAvailableListener(texture -> drawFrame(true), handler);
             decoderSurface = new Surface(decoderTexture);
@@ -226,7 +235,7 @@ final class EglRenderer {
     void resetPlayback() {
         handler.post(() -> {
             if (closed) return;
-            handler.removeCallbacks(checkFirstFrame);
+            clearFirstFrameDeadline();
             handler.removeCallbacks(retryWindow);
             retryWindowAt = retryWindowUntil = 0;
             firstFrame = false;
@@ -256,7 +265,7 @@ final class EglRenderer {
         lightFsr = false;
         fallback = null;
         modelProblems.clear();
-        modelUnavailable = false;
+        sourceEstimated = false;
         surfaceLimit = null;
     }
 
@@ -275,14 +284,23 @@ final class EglRenderer {
 
     void expectFirstFrame(int timeoutMillis) {
         handler.post(() -> {
-            if (closed || firstFrame || modelUnavailable) return;
+            if (closed || firstFrame) return;
+            // Repeated visibility callbacks must not keep pushing the deadline into the future.
+            long deadline = SystemClock.uptimeMillis() + timeoutMillis;
+            if (firstFrameDeadline != 0 && deadline >= firstFrameDeadline) return;
             handler.removeCallbacks(checkFirstFrame);
-            handler.postDelayed(checkFirstFrame, timeoutMillis);
+            firstFrameDeadline = deadline;
+            handler.postAtTime(checkFirstFrame, deadline);
         });
     }
 
     void cancelFirstFrameWatchdog() {
-        handler.post(() -> handler.removeCallbacks(checkFirstFrame));
+        handler.post(this::clearFirstFrameDeadline);
+    }
+
+    private void clearFirstFrameDeadline() {
+        handler.removeCallbacks(checkFirstFrame);
+        firstFrameDeadline = 0;
     }
 
     void sourceChanged(Resolution.Size size) {
@@ -324,14 +342,17 @@ final class EglRenderer {
                     if (changedScreen || changedStatusLayout || optionsDirty) drawFrame(false);
                     return;
                 }
-                if (android.os.Build.VERSION.SDK_INT >= 33 && isHdr(decoderTexture.getDataSpace())) {
+                if (isHdr(decoderTexture)) {
                     fail("HDR 画面", null);
                     return;
                 }
-                source = output.source();
-                if (source == null) return;
                 decoderTexture.getTransformMatrix(matrix);
-                if (Math.abs(matrix[1]) > Math.abs(matrix[0])) source = source.rotated();
+                Resolution.Size decoded = output.source();
+                if (decoded == null && !sourceEstimated) {
+                    Diagnostics.info(session + " no video dimensions yet, using the display size locally");
+                }
+                sourceEstimated = decoded == null;
+                source = Resolution.frameSize(decoded, output.viewport(), screen, Math.abs(matrix[1]) > Math.abs(matrix[0]));
             } else {
                 if (!changedScreen && !optionsDirty) {
                     if (!changedStatusLayout) return;
@@ -342,16 +363,16 @@ final class EglRenderer {
                         return;
                     }
                 }
+                if (plan == null) return;
                 source = plan.source();
             }
-            if (screen == null) return;
+            if (screen == null || source == null) return;
             Resolution.Plan next = Resolution.plan(source, settings.input(), settings.output(), screen);
             boolean geometryChanged = !next.equals(plan) || changedScreen;
             boolean changedPlan = geometryChanged || optionsDirty;
             optionsDirty = false;
             if (geometryChanged) {
                 stopRemote();
-                modelUnavailable = false;
                 surfaceLimit = null;
                 modelProblems.clear();
             }
@@ -364,7 +385,6 @@ final class EglRenderer {
                 if (gap >= 8_000_000 && gap <= 100_000_000) interval = (interval * 7 + gap) / 8;
             }
             lastTextureTimestamp = timestamp;
-            if (modelUnavailable) return;
             Resolution.Size target = plan.output();
             if (renderingModel == UpscaleModel.FSRCNN && settings.fsrcnnFallback() == Settings.KEEP_MODEL) {
                 if (surfaceLimit != null) target = surfaceLimit;
@@ -396,7 +416,7 @@ final class EglRenderer {
             VideoAlgorithm executed;
             List<Resolution.Size> stages;
             RemoteRender.Decision returned = RemoteRender.Decision.LOCAL;
-            if (renderingModel.isRemote() && output.canStream()) {
+            if (renderingModel.isRemote() && !sourceEstimated && output.canStream()) {
                 if (remote == null) remote = new RemoteRender(output.context(), handler, this::redrawForRemote);
                 returned = remote.draw(settings, source, actualWindow, output.nominalFrameInterval(),
                         display, eglConfig, context, window, pipeline, oes, matrix, began, timestamp / 1000, freshFrame);
@@ -451,7 +471,6 @@ final class EglRenderer {
             }
             EGLExt.eglPresentationTimeANDROID(display, window, presentation);
             require(eglSwapBuffers(display, window), "eglSwapBuffers");
-            windowHasFrame = true;
             presentedStatusLayout = statusLayout;
             if (changedWindow) {
                 reportedWindow = actualWindow;
@@ -463,7 +482,7 @@ final class EglRenderer {
             if (changedAlgorithm || changedPlan || changedWindow || changedStages) logPlan();
             if (!firstFrame) {
                 firstFrame = true;
-                handler.removeCallbacks(checkFirstFrame);
+                clearFirstFrameDeadline();
                 Diagnostics.info(session + " firstFrame output=" + plan.output() + " window=" + actualWindow);
             }
             if (changedScreen && previousScreen != null) {
@@ -533,20 +552,33 @@ final class EglRenderer {
             return true;
         }
         if (SystemClock.uptimeMillis() < retryWindowAt) return false;
-        OutputWindow.load(apkPath);
+        // Without the optional JNI bridge, render at the native window size.
+        if (!resizeAvailable && window != EGL_NO_SURFACE) {
+            requestedWindow = size;
+            return true;
+        }
         if (window != EGL_NO_SURFACE) {
             require(eglMakeCurrent(display, bootstrap, bootstrap, context), "eglMakeCurrent(resize)");
             require(eglDestroySurface(display, window), "eglDestroySurface(resize)");
             window = EGL_NO_SURFACE;
         }
-        windowHasFrame = false;
-        int result = OutputWindow.setBufferSize(destination, size.width(), size.height());
-        if (result != 0) throw new IllegalStateException("Could not resize Surface: " + result);
+        if (resizeAvailable) {
+            try {
+                OutputWindow.load(apkPath);
+                int result = OutputWindow.setBufferSize(destination, size.width(), size.height());
+                if (result != 0) throw new IllegalStateException("Could not resize Surface: " + result);
+                bufferSizeChanged = true;
+            } catch (RuntimeException | LinkageError failure) {
+                resizeAvailable = false;
+                Diagnostics.warning(session + " using the native window size", failure);
+            }
+        }
         requestedWindow = size;
         window = eglCreateWindowSurface(display, eglConfig, destination, new int[]{EGL_NONE}, 0);
         if (window == EGL_NO_SURFACE) {
             int error = eglGetError();
-            if (error == EGL_BAD_ALLOC && !firstFrame && destinationIsValid()) {
+            if ((error == EGL_BAD_ALLOC || error == EGL_BAD_NATIVE_WINDOW)
+                    && !firstFrame && destinationIsValid()) {
                 // The player can disconnect its previous producer after the setter returns.
                 long now = SystemClock.uptimeMillis();
                 if (retryWindowUntil == 0) retryWindowUntil = now + WINDOW_RETRY_TIMEOUT_MS;
@@ -572,8 +604,10 @@ final class EglRenderer {
         return dimension[0];
     }
 
-    private static boolean isHdr(int dataSpace) {
-        int transfer = DataSpace.getTransfer(dataSpace);
+    private static boolean isHdr(SurfaceTexture texture) {
+        if (android.os.Build.VERSION.SDK_INT < 33) return false;
+        // Android's dataspace transfer is a five-bit field starting at bit 22.
+        int transfer = texture.getDataSpace() & (31 << 22);
         return transfer == DataSpace.TRANSFER_ST2084 || transfer == DataSpace.TRANSFER_HLG;
     }
 
@@ -644,7 +678,9 @@ final class EglRenderer {
             else Diagnostics.warning(session + " fallback=" + fallback, failure);
             return true;
         }
-        if (renderingModel.isLiveAction() && cannotRender && (!firstFrame || !windowHasFrame)) {
+        // KEEP_MODEL tolerates soft limits. After a hard failure there will be no further
+        // frames to present, so release the producer and give playback back to the player.
+        if (cannotRender) {
             fail(reason + "，已切换原画", failure);
             return false;
         }
@@ -652,15 +688,11 @@ final class EglRenderer {
             if (failure == null) Diagnostics.info(session + " keep model: " + reason);
             else Diagnostics.warning(session + " keep model: " + reason, failure);
         }
-        if (cannotRender) {
-            modelUnavailable = true;
-            handler.removeCallbacks(checkFirstFrame);
-        }
-        return !cannotRender;
+        return true;
     }
 
     private void logPlan() {
-        Diagnostics.info(session + " source=" + plan.source() + " input=" + plan.input()
+        Diagnostics.info(session + " source=" + plan.source() + (sourceEstimated ? " (estimated)" : "") + " input=" + plan.input()
                 + " screen=" + screenUsed + " output=" + plan.output() + " window=" + reportedWindow
                 + " stages=" + reportedStages + " selectedModel=" + settings.model().label
                 + " renderingModel=" + renderingModel.label + " algorithm=" + algorithm
@@ -696,23 +728,36 @@ final class EglRenderer {
         stopped.thenRun(callback);
     }
 
+    private void release(String resource, Runnable cleanup) {
+        try {
+            cleanup.run();
+        } catch (RuntimeException | LinkageError failure) {
+            Diagnostics.warning(session + " releasing " + resource, failure);
+        }
+    }
+
     private void dispose() {
-        handler.removeCallbacks(checkFirstFrame);
+        clearFirstFrameDeadline();
         handler.removeCallbacks(retryWindow);
         try {
-            stopRemote();
-            if (decoderSurface != null) decoderSurface.release();
-            if (decoderTexture != null) decoderTexture.release();
-            if (pipeline != null) pipeline.close();
-            if (oes != 0) glDeleteTextures(1, new int[]{oes}, 0);
+            release("remote", this::stopRemote);
+            if (decoderSurface != null) release("decoder surface", decoderSurface::release);
+            if (decoderTexture != null) release("decoder texture", decoderTexture::release);
+            if (pipeline != null) release("pipeline", pipeline::close);
+            if (oes != 0) release("external texture", () -> glDeleteTextures(1, new int[]{oes}, 0));
             if (display != EGL_NO_DISPLAY) {
-                if (requestedWindow != null && destination.isValid()) OutputWindow.setBufferSize(destination, 0, 0);
+                if (bufferSizeChanged && destination.isValid()) {
+                    release("buffer size", () -> OutputWindow.setBufferSize(destination, 0, 0));
+                }
                 eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
                 if (window != EGL_NO_SURFACE) eglDestroySurface(display, window);
                 if (bootstrap != EGL_NO_SURFACE) eglDestroySurface(display, bootstrap);
                 if (context != EGL_NO_CONTEXT) eglDestroyContext(display, context);
+                if (initialized) eglTerminate(display);
                 eglReleaseThread();
             }
+        } catch (RuntimeException | LinkageError failure) {
+            Diagnostics.warning(session + " releasing EGL", failure);
         } finally {
             if (totalFrames > 0) Diagnostics.info(session + " ended totalSubmitted=" + totalFrames);
             thread.quitSafely();

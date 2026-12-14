@@ -10,6 +10,14 @@ public final class StatusIndicatorTest {
     private static final Resolution.Size SOURCE = new Resolution.Size(960, 540);
     private static final Resolution.Size WINDOW = new Resolution.Size(1920, 1080);
 
+    @Test public void skipsInvalidTransformsDuringWindowTransitions() {
+        org.junit.Assert.assertTrue(StatusIndicator.Layout.fullFrame(WINDOW).valid());
+        org.junit.Assert.assertFalse(new StatusIndicator.Layout(0, 0, 0, 0, 0, 0,
+                0, 0, 320, 480, 1, 11, 12).valid());
+        org.junit.Assert.assertFalse(new StatusIndicator.Layout(1, 0, Float.NaN, 0, 1, 0,
+                0, 0, 320, 480, 1, 11, 12).valid());
+    }
+
     @Test public void distinguishesFramesThatOnlySharpenResizeOrPassThrough() {
         assertEquals("原画", compact(VideoAlgorithm.ORIGINAL));
         assertEquals("锐化", compact(VideoAlgorithm.RCAS));

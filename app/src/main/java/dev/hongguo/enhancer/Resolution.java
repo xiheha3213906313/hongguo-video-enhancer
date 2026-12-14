@@ -49,6 +49,12 @@ public final class Resolution {
         return result;
     }
 
+    // A view's bounds already describe presentation orientation. Rotate only decoded dimensions.
+    static Size frameSize(Size decoded, Size viewport, Size screen, boolean rotated) {
+        if (decoded != null) return rotated ? decoded.rotated() : decoded;
+        return viewport == null ? screen : viewport;
+    }
+
     public static Plan plan(Size source, int inputLimit, int outputChoice, Size screen) {
         int shorter = source.shortEdge();
         Size input = shorter * 100L <= inputLimit * 105L ? source

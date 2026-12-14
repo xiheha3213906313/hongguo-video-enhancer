@@ -34,6 +34,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -62,6 +63,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import java.io.IOException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.BasicComponent
 import top.yukonga.miuix.kmp.basic.Card
@@ -85,8 +87,13 @@ class SettingsActivity : ComponentActivity() {
     private val saveInput = Runnable { applyCustom(showError = true) }
     private val refreshActive = object : Runnable {
         override fun run() {
-            activeAlgorithm = contentResolver.query(Settings.ACTIVE_URI, null, null, null, null)
-                ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+            activeAlgorithm = runCatching {
+                contentResolver.query(Settings.ACTIVE_URI, null, null, null, null)?.use { cursor ->
+                    if (!cursor.moveToFirst()) return@use null
+                    val state = if (cursor.columnCount > 1 && cursor.getInt(1) == 1) "正在处理" else "最近 5 分钟"
+                    "$state · ${cursor.getString(0)}"
+                }
+            }.getOrNull()
             ui.postDelayed(this, 600)
         }
     }
@@ -99,6 +106,7 @@ class SettingsActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        Diagnostics.attach(application)
         val preferences = Settings.preferences(this)
         settings = Settings.read(preferences)
         customSelected = preferences.getBoolean(CUSTOM, settings.input() !in INPUTS)
@@ -139,6 +147,7 @@ class SettingsActivity : ComponentActivity() {
     private fun SettingsPage() {
         val showDiagnostics = remember { mutableStateOf(false) }
         val showRemote = remember { mutableStateOf(false) }
+        val showCheck = remember { mutableStateOf(false) }
         Scaffold { insets ->
             Box(
                 modifier = Modifier.fillMaxSize().padding(insets).consumeWindowInsets(insets).imePadding(),
@@ -156,6 +165,10 @@ class SettingsActivity : ComponentActivity() {
                         fontWeight = FontWeight.Medium,
                         color = MiuixTheme.colorScheme.onSurface,
                     )
+                    if (BuildConfig.PROBE_ONLY) {
+                        Text("本包只记录播放器接口，不会开启增强。日常播放请安装普通版。",
+                            modifier = Modifier.padding(bottom = 12.dp))
+                    }
 
                     Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(0.dp)) {
                         val model = settings.model()
@@ -169,7 +182,7 @@ class SettingsActivity : ComponentActivity() {
                             value = model.label,
                             items = MODEL_LABELS,
                             selected = MODELS.indexOf(model),
-                            status = algorithm?.let { "最近处理记录 · $it" },
+                            status = algorithm ?: if (BuildConfig.PROBE_ONLY) null else "最近 5 分钟未收到红果处理记录",
                         ) { updateSettings(model = MODELS[it]) }
                         SettingsDivider()
                         OptionRow(
@@ -197,12 +210,28 @@ class SettingsActivity : ComponentActivity() {
                     Card(modifier = Modifier.fillMaxWidth(), insideMargin = PaddingValues(0.dp)) {
                         SuperArrow(title = "超分服务器", onClick = { showRemote.value = true })
                         SettingsDivider()
+                        SuperArrow(title = "本机渲染自检", onClick = { showCheck.value = true })
+                        SettingsDivider()
                         SuperArrow(title = "诊断日志", onClick = { showDiagnostics.value = true })
                     }
                 }
             }
 
             if (showRemote.value) RemoteSettings(showRemote)
+            if (showCheck.value) {
+                var result by remember { mutableStateOf<String?>(null) }
+                LaunchedEffect(Unit) {
+                    val current = settings
+                    result = withContext(Dispatchers.IO) { RenderCheck.run(applicationContext, current) }
+                }
+                SuperDialog(show = showCheck, title = "本机渲染自检", onDismissRequest = { showCheck.value = false }) {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(result ?: "正在用测试图检查视频输入、模型和画面输出…")
+                        Text("只测试本机渲染，不读取红果内容，也不连接服务器。播放器是否接入可查看诊断日志。")
+                        TextButton("关闭", onClick = { showCheck.value = false })
+                    }
+                }
+            }
 
             var log by remember { mutableStateOf<DiagnosticLog?>(null) }
             LaunchedEffect(showDiagnostics.value) {
@@ -252,11 +281,28 @@ class SettingsActivity : ComponentActivity() {
         var upload by remember { mutableStateOf(saved.uploadMbps().takeIf { it > 0 }?.toString().orEmpty()) }
         var download by remember { mutableStateOf(saved.downloadMbps().takeIf { it > 0 }?.toString().orEmpty()) }
         var status by remember { mutableStateOf("") }
+        var checking by remember { mutableStateOf(false) }
+        val scope = rememberCoroutineScope()
+
+        fun enteredPreferences(): RemotePreferences? {
+            val up = if (upload.isBlank()) 0 else upload.trim().toIntOrNull() ?: -1
+            val down = if (download.isBlank()) 0 else download.trim().toIntOrNull() ?: -1
+            val preferences = RemotePreferences(
+                host.trim(), port.trim().toIntOrNull() ?: 0,
+                pin.trim().replace(":", ""), secret.trim(), profile, up, down,
+            )
+            if (!preferences.paired()) {
+                status = if (up !in 0..64 || down !in 0..64) "码率需为 1–64 Mbps，留空自动"
+                    else "请核对主机地址、端口、各含 64 个十六进制字符的证书指纹与密钥"
+                return null
+            }
+            return preferences
+        }
 
         SuperDialog(show = show, title = "超分服务器", onDismissRequest = { show.value = false }) {
             Column(Modifier.heightIn(max = 440.dp).verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("输入 Mac 或 RTX 主机地址。Mac USB 可填写 127.0.0.1。Tailscale 支持 tailnet IP 或 MagicDNS 名称。")
+                Text("输入 Mac 或 RTX 主机地址。USB 转发可填写 127.0.0.1。仅选择远程模型时发送视频帧。")
                 TextField(value = host, onValueChange = { host = it }, label = "服务器地址", singleLine = true)
                 TextField(value = port, onValueChange = { port = it }, label = "端口", singleLine = true)
                 TextField(value = pin, onValueChange = { pin = it }, label = "证书 SHA-256", singleLine = true)
@@ -282,21 +328,24 @@ class SettingsActivity : ComponentActivity() {
                             if (status == "正在查找局域网 Mac…") status = "没有发现 Mac，可手动输入地址"
                         }, 6500)
                     })
+                    TextButton(text = "测试配对", enabled = !checking, onClick = {
+                        val prefs = enteredPreferences() ?: return@TextButton
+                        checking = true
+                        status = "正在验证证书和配对密钥…"
+                        scope.launch {
+                            val message = withContext(Dispatchers.IO) { prefs.checkPairing() }
+                            checking = false
+                            status = if (enteredPreferences() == prefs) message else "配置已修改，请重新测试配对"
+                        }
+                    })
                     TextButton(text = "撤销配对", onClick = {
                         RemotePreferences("", RemotePreferences.PORT, "", "", 540, 0, 0).save(this@SettingsActivity)
                         show.value = false
                     })
                     TextButton(text = "保存", onClick = {
-                        val up = if (upload.isBlank()) 0 else upload.toIntOrNull() ?: -1
-                        val down = if (download.isBlank()) 0 else download.toIntOrNull() ?: -1
-                        val preferences = RemotePreferences(host.trim(), port.toIntOrNull() ?: 0,
-                            pin.trim().replace(":", ""), secret.trim(), profile, up, down)
-                        if (!preferences.paired() || up !in 0..64 || down !in 0..64) {
-                            status = "请核对地址、端口、各含 64 个十六进制字符的证书指纹与密钥"
-                        } else {
-                            preferences.save(this@SettingsActivity)
-                            show.value = false
-                        }
+                        val preferences = enteredPreferences() ?: return@TextButton
+                        preferences.save(this@SettingsActivity)
+                        show.value = false
                     })
                 }
             }

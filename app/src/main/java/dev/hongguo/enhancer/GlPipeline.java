@@ -1,7 +1,8 @@
 package dev.hongguo.enhancer;
 
 import android.opengl.GLES11Ext;
-import java.io.DataInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -40,6 +41,7 @@ final class GlPipeline implements AutoCloseable {
     private FsrcnnSmall fsrcnnSmall;
     private LiveActionSr liveActionSr;
     private StatusIndicator statusIndicator;
+    private boolean statusUnavailable;
 
     GlPipeline(String apkPath) throws IOException {
         this.apkPath = apkPath;
@@ -186,8 +188,15 @@ final class GlPipeline implements AutoCloseable {
 
     void presentStatus(VideoAlgorithm algorithm, Resolution.Size source, List<Resolution.Size> stages,
             Resolution.Size window, FrameMetrics.Sample metrics, StatusIndicator.Layout layout, boolean detailed) {
-        if (statusIndicator == null) statusIndicator = new StatusIndicator(program(StatusIndicator.FRAGMENT));
-        statusIndicator.draw(algorithm, source, stages, window, metrics, layout, detailed);
+        if (statusUnavailable) return;
+        try {
+            if (statusIndicator == null) statusIndicator = new StatusIndicator(program(StatusIndicator.FRAGMENT));
+            statusIndicator.draw(algorithm, source, stages, window, metrics, layout, detailed);
+        } catch (RuntimeException | LinkageError failure) {
+            // A broken label or a transient view transform must not take down playback.
+            statusUnavailable = true;
+            Diagnostics.warning("状态角标不可用，继续处理视频", failure);
+        }
     }
 
     void resetTextures() {
@@ -278,17 +287,34 @@ final class GlPipeline implements AutoCloseable {
     }
 
     byte[] assetBytes(String name) throws IOException {
-        try (ZipFile apk = new ZipFile(apkPath)) {
-            var entry = apk.getEntry("assets/" + name);
-            if (entry == null) throw new IOException("Missing asset: " + name);
-            long size = entry.getSize();
-            if (size < 0 || size > Integer.MAX_VALUE) throw new IOException("Invalid asset size: " + name);
-            try (DataInputStream in = new DataInputStream(apk.getInputStream(entry))) {
-                byte[] bytes = new byte[(int) size];
-                in.readFully(bytes);
-                return bytes;
+        String path = "assets/" + name;
+        IOException failed = null;
+        if (apkPath != null) {
+            try (ZipFile apk = new ZipFile(apkPath)) {
+                var entry = apk.getEntry(path);
+                if (entry == null) throw new IOException("Missing asset: " + name);
+                try (InputStream in = apk.getInputStream(entry)) {
+                    return readAsset(in);
+                }
+            } catch (IOException | SecurityException unavailable) {
+                failed = new IOException("Cannot read module asset: " + name, unavailable);
             }
         }
+        // Some LSPosed loaders can still open the embedded assets when direct APK access fails.
+        try (InputStream in = GlPipeline.class.getResourceAsStream("/" + path)) {
+            if (in != null) return readAsset(in);
+        }
+        throw failed != null ? failed : new IOException("Missing module asset: " + name);
+    }
+
+    private static byte[] readAsset(InputStream in) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        for (int read; (read = in.read(buffer)) != -1;) {
+            if (out.size() + read > 2 * 1024 * 1024) throw new IOException("Module asset too large");
+            out.write(buffer, 0, read);
+        }
+        return out.toByteArray();
     }
 
     int program(String fragment) {

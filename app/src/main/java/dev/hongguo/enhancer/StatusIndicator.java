@@ -40,6 +40,13 @@ final class StatusIndicator implements AutoCloseable {
             return new Layout(window.width(), 0, 0, 0, window.height(), 0,
                     0, 0, window.width(), window.height(), 1, 11, 12);
         }
+
+        boolean valid() {
+            float determinant = xx * yy - xy * yx;
+            return Float.isFinite(determinant) && Math.abs(determinant) > 1e-6f
+                    && Float.isFinite(tx) && Float.isFinite(ty) && right > left && bottom > top
+                    && density > 0 && smallText > 0 && detailedText > 0;
+        }
     }
 
     private record Caption(VideoAlgorithm algorithm, Resolution.Size source,
@@ -70,6 +77,7 @@ final class StatusIndicator implements AutoCloseable {
     void draw(VideoAlgorithm algorithm, Resolution.Size source, List<Resolution.Size> stages,
             Resolution.Size window, FrameMetrics.Sample metrics, Layout layout, boolean detailed) {
         if (layout == null) layout = Layout.fullFrame(window);
+        if (!layout.valid()) return;
         Caption next = detailed ? new Caption(algorithm, source, stages, metrics)
                 : new Caption(algorithm, null, List.of(), null);
         if (!next.equals(caption) || !window.equals(this.window) || !layout.equals(this.layout)) {

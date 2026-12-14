@@ -13,7 +13,9 @@ import android.util.Log;
 
 public final class SettingsProvider extends ContentProvider {
     private static final long ACTIVE_TIMEOUT_MS = 2800;
-    private String activeAlgorithm;
+    private static final long RECENT_TIMEOUT_MS = 5 * 60_000L;
+    private String lastAlgorithm;
+    private boolean reporting;
     private long activeAt;
 
     @Override public boolean onCreate() { return true; }
@@ -55,17 +57,20 @@ public final class SettingsProvider extends ContentProvider {
     }
 
     private synchronized Cursor active() {
-        MatrixCursor result = new MatrixCursor(new String[]{"algorithm"}, 1);
-        if (activeAlgorithm != null && SystemClock.elapsedRealtime() - activeAt < ACTIVE_TIMEOUT_MS) {
-            result.addRow(new Object[]{activeAlgorithm});
+        MatrixCursor result = new MatrixCursor(new String[]{"algorithm", "active"}, 1);
+        long age = SystemClock.elapsedRealtime() - activeAt;
+        if (lastAlgorithm != null && age < RECENT_TIMEOUT_MS) {
+            result.addRow(new Object[]{lastAlgorithm, reporting && age < ACTIVE_TIMEOUT_MS ? 1 : 0});
         }
         return result;
     }
 
     private synchronized void reportAlgorithm(String name) {
-        VideoAlgorithm algorithm = name == null ? null : VideoAlgorithm.valueOf(name);
-        activeAlgorithm = algorithm == null ? null : algorithm.label;
-        activeAt = SystemClock.elapsedRealtime();
+        reporting = name != null;
+        if (reporting) {
+            lastAlgorithm = VideoAlgorithm.valueOf(name).label;
+            activeAt = SystemClock.elapsedRealtime();
+        }
     }
 
     private void checkCaller() {

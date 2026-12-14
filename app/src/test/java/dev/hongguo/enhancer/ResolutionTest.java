@@ -12,6 +12,14 @@ public final class ResolutionTest {
     private static final Resolution.Size PORTRAIT = size(2064, 3096);
     private static final Resolution.Size LANDSCAPE = PORTRAIT.rotated();
 
+    @Test public void onlyDecodedDimensionsNeedTheTextureRotation() {
+        Resolution.Size view = size(540, 960);
+        assertEquals(view, Resolution.frameSize(null, view, PORTRAIT, true));
+        assertEquals(PORTRAIT, Resolution.frameSize(null, null, PORTRAIT, false));
+        assertEquals(view.rotated(), Resolution.frameSize(view, null, PORTRAIT, true));
+        org.junit.Assert.assertNull(Resolution.frameSize(null, null, null, false));
+    }
+
     @Test public void defaultInputResizesOnlySourcesAboveTolerance() {
         assertEquals(size(720, 1280), plan(size(1080, 1920), 720, 1080, PORTRAIT).input());
         assertEquals(size(720, 1280), plan(size(720, 1280), 720, 1080, PORTRAIT).input());

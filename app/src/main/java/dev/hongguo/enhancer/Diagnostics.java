@@ -1,6 +1,5 @@
 package dev.hongguo.enhancer;
 
-import android.app.AndroidAppHelper;
 import android.app.Application;
 import android.os.Bundle;
 import android.os.Handler;
@@ -21,10 +20,19 @@ final class Diagnostics {
     private static final ArrayDeque<Entry> queue = new ArrayDeque<>();
     private static final Runnable FLUSH = Diagnostics::flush;
     private static Handler worker;
+    private static volatile Application application;
     private static long sequence;
     private static boolean scheduled;
     private static long algorithmAt;
     private static VideoAlgorithm algorithm;
+
+    static void attach(Application app) {
+        if (app == null) return;
+        synchronized (LOCK) {
+            application = app;
+            if (!queue.isEmpty()) schedule();
+        }
+    }
 
     static void activeAlgorithm(VideoAlgorithm value) {
         synchronized (LOCK) {
@@ -33,7 +41,7 @@ final class Diagnostics {
             algorithm = value;
             algorithmAt = now;
             worker().post(() -> {
-                Application app = AndroidAppHelper.currentApplication();
+                Application app = application;
                 if (app == null) return;
                 try {
                     app.getContentResolver().call(Settings.URI, "reportAlgorithm",
@@ -78,7 +86,7 @@ final class Diagnostics {
     }
 
     private static void schedule() {
-        if (scheduled) return;
+        if (scheduled || application == null) return;
         scheduled = true;
         worker().postDelayed(FLUSH, 650);
     }
@@ -96,7 +104,7 @@ final class Diagnostics {
                 last = item.sequence();
             }
         }
-        Application app = AndroidAppHelper.currentApplication();
+        Application app = application;
         if (app == null) return;
         Bundle arguments = new Bundle();
         arguments.putString("lines", snapshot.toString());
