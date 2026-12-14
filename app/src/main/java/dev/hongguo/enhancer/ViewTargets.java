@@ -21,6 +21,7 @@ import android.view.View;
 import android.view.ViewTreeObserver;
 import android.view.Window;
 import android.view.WindowInsets;
+import android.view.WindowManager;
 
 import java.lang.ref.WeakReference;
 import java.util.Collections;
@@ -37,7 +38,11 @@ import de.robv.android.xposed.XposedBridge;
 final class ViewTargets {
     final class Target {
         private final WeakReference<View> view;
-        private WeakReference<Activity> lastHost = new WeakReference<>(null);
+        private volatile WeakReference<Activity> lastHost = new WeakReference<>(null);
+        private volatile boolean holderSecure;
+        volatile boolean attached;
+        volatile boolean tagged;
+        volatile Resolution.Size viewport;
         volatile boolean secure;
         volatile boolean visible;
         volatile Resolution.Size screen;
@@ -54,7 +59,7 @@ final class ViewTargets {
         private final float[] transformValues = new float[9];
         private final int[] rootLocation = new int[2];
         private final ViewTreeObserver.OnPreDrawListener observeStatus = () -> {
-            if (updateStatusLayout()) changed.accept(this);
+            updatePresentation(false);
             return true;
         };
 
@@ -64,22 +69,58 @@ final class ViewTargets {
 
         View view() { return view.get(); }
 
+        PlaybackScene.Host host() {
+            Activity host = activity();
+            return PlaybackScene.host(attached, host == null ? null : host.getClass().getName(), screen != null);
+        }
+
         void update() {
+            if (Looper.myLooper() != Looper.getMainLooper()) {
+                ui.post(this::update);
+                return;
+            }
             View video = view();
             if (video == null) return;
+            boolean wasAttached = attached;
+            attached = video.isAttachedToWindow();
             Resolution.Size next = displaySize(video);
             boolean displayChanged = next != null && !next.equals(screen);
             if (displayChanged) screen = next;
-            boolean layoutChanged = updateStatusLayout();
-            Activity host = activity();
+            Activity host = attached ? findHost(video) : null;
             boolean hostChanged = host != lastHost.get();
             if (hostChanged) lastHost = new WeakReference<>(host);
-            if (displayChanged || hostChanged || layoutChanged) changed.accept(this);
+            updatePresentation(displayChanged || hostChanged || wasAttached != attached);
+        }
+
+        private void updatePresentation(boolean notify) {
+            View video = view();
+            if (video == null) return;
+            boolean wasVisible = visible;
+            boolean wasSecure = secure;
+            boolean wasTagged = tagged;
+            tagged = "VIDEO_VIEW_TAG".equals(video.getTag());
+            int w = video.getWidth(), h = video.getHeight();
+            if (w > 0 && h > 0 && (viewport == null || w != viewport.width() || h != viewport.height())) {
+                viewport = new Resolution.Size(w, h);
+                notify = true;
+            }
+            Activity activity = activity();
+            Window window = activity == null ? null : activity.getWindow();
+            secure = holderSecure || (window != null
+                    && (window.getAttributes().flags & WindowManager.LayoutParams.FLAG_SECURE) != 0)
+                    || (video.getRootView().getLayoutParams() instanceof WindowManager.LayoutParams params
+                    && (params.flags & WindowManager.LayoutParams.FLAG_SECURE) != 0);
+            if (secure && !wasSecure) hardened.accept(this);
+            boolean layoutChanged = updateStatusLayout();
+            if (notify || wasSecure != secure || wasVisible != visible || wasTagged != tagged || layoutChanged) {
+                changed.accept(this);
+            }
         }
 
         private boolean updateStatusLayout() {
             View video = view();
             visible = video != null && video.isAttachedToWindow() && video.isShown()
+                    && video.getAlpha() > 0 && video.getWindowVisibility() == View.VISIBLE
                     && video.getGlobalVisibleRect(visibleArea) && !visibleArea.isEmpty();
             if (!visible) return false;
             int width = video.getWidth();
@@ -92,7 +133,10 @@ final class ViewTargets {
             safeArea.offset(-rootLocation[0], -rootLocation[1]);
             WindowInsets insets = root.getRootWindowInsets();
             if (insets != null) safeArea.top = Math.max(safeArea.top, insets.getSystemWindowInsetTop());
-            visibleArea.intersect(safeArea);
+            if (!safeArea.isEmpty() && !visibleArea.intersect(safeArea)) {
+                visible = false;
+                return false;
+            }
 
             statusTransform.reset();
             if (video instanceof TextureView texture) texture.getTransform(statusTransform);
@@ -125,6 +169,7 @@ final class ViewTargets {
         }
 
         private void observeStatus(View video) {
+            stopObservingStatus();
             statusObserver = video.getViewTreeObserver();
             statusObserver.addOnPreDrawListener(observeStatus);
         }
@@ -134,9 +179,9 @@ final class ViewTargets {
             statusObserver = null;
         }
 
-        Activity activity() {
-            View video = view();
-            if (video == null) return null;
+        Activity activity() { return lastHost.get(); }
+
+        private Activity findHost(View video) {
             if (video.isAttachedToWindow()) {
                 Activity owner = windowActivity(video.getRootView());
                 if (owner != null) return owner;
@@ -216,40 +261,48 @@ final class ViewTargets {
         this.hardened = hardened;
         this.destroyed = destroyed;
         this.changed = changed;
-        XposedBridge.hookAllConstructors(SurfaceView.class, new XC_MethodHook() {
+        ModuleEntry.optional("SurfaceView constructors", () -> XposedBridge.hookAllConstructors(SurfaceView.class, new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
-                watchHolder((SurfaceView) param.thisObject);
+                if (!param.hasThrowable()) watchHolder((SurfaceView) param.thisObject);
             }
-        });
-        XposedBridge.hookAllMethods(SurfaceView.class, "setSecure", new XC_MethodHook() {
+        }));
+        hook(SurfaceView.class, "setSecure", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (param.hasThrowable()) return;
                 SurfaceView video = (SurfaceView) param.thisObject;
                 watchHolder(video);
                 Target target = views.get(video);
                 if (target != null) {
-                    target.secure = (Boolean) param.args[0];
-                    if (target.secure) hardened.accept(target);
+                    target.holderSecure = (Boolean) param.args[0];
+                    if (target.holderSecure) {
+                        target.secure = true;
+                        hardened.accept(target);
+                    }
+                    target.update();
                 }
             }
         });
         // TextureView creates the native window before it calls onSurfaceTextureAvailable.
         // The listener can hand a new Surface to the player without calling the getter.
-        if (XposedBridge.hookAllMethods(TextureView.class, "nCreateNativeWindow", new XC_MethodHook() {
+        XC_MethodHook created = new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
-                if (!param.hasThrowable() && param.args[0] instanceof SurfaceTexture texture) {
+                if (!param.hasThrowable() && param.thisObject instanceof TextureView video
+                        && param.args.length > 0 && param.args[0] instanceof SurfaceTexture texture) {
+                    registerTexture(video, texture);
+                }
+            }
+        };
+        hook(TextureView.class, "nCreateNativeWindow", created);
+        hook(TextureView.class, "setSurfaceTexture", created);
+        // Some Android versions or application wrappers never call the native creation hook.
+        hook(TextureView.class, "getSurfaceTexture", new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (!param.hasThrowable() && param.getResult() instanceof SurfaceTexture texture) {
                     registerTexture((TextureView) param.thisObject, texture);
                 }
             }
-        }).isEmpty()) {
-            XposedBridge.hookAllMethods(TextureView.class, "getSurfaceTexture", new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam param) {
-                    if (param.getResult() instanceof SurfaceTexture texture) {
-                        registerTexture((TextureView) param.thisObject, texture);
-                    }
-                }
-            });
-        }
-        XposedBridge.hookAllMethods(TextureView.class, "nDestroyNativeWindow", new XC_MethodHook() {
+        });
+        hook(TextureView.class, "nDestroyNativeWindow", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 Target target = views.get(param.thisObject);
                 if (target == null || param.hasThrowable()) return;
@@ -262,7 +315,7 @@ final class ViewTargets {
                 Diagnostics.info("TextureView window detached view=" + System.identityHashCode(param.thisObject));
             }
         });
-        XposedBridge.hookAllMethods(SurfaceTexture.class, "release", new XC_MethodHook() {
+        hook(SurfaceTexture.class, "release", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 if (param.hasThrowable()) return;
                 Target target;
@@ -276,14 +329,18 @@ final class ViewTargets {
                 destroyed.accept(target, "display texture released");
             }
         });
-        XposedBridge.hookAllConstructors(Surface.class, new XC_MethodHook() {
+        ModuleEntry.optional("Surface constructors", () -> XposedBridge.hookAllConstructors(Surface.class, new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 if (!param.hasThrowable() && param.args.length == 1
                         && param.args[0] instanceof SurfaceTexture texture) {
                     textureSurfaces.put((Surface) param.thisObject, new WeakReference<>(texture));
                 }
             }
-        });
+        }));
+    }
+
+    private static void hook(Class<?> type, String name, XC_MethodHook hook) {
+        ModuleEntry.optional(type.getSimpleName() + "." + name, () -> XposedBridge.hookAllMethods(type, name, hook));
     }
 
     Destination get(Surface surface) {
@@ -299,6 +356,7 @@ final class ViewTargets {
     }
 
     private void registerTexture(TextureView video, SurfaceTexture texture) {
+        if (texture.isReleased()) return;
         Target target = watch(video);
         SurfaceTexture previous;
         Target previousOwner;
@@ -395,8 +453,10 @@ final class ViewTargets {
                 }
                 @Override public void onViewDetachedFromWindow(View view) {
                     target.stopObservingStatus();
+                    target.attached = false;
                     target.visible = false;
                     target.lastHost.clear();
+                    changed.accept(target);
                 }
             });
         };
@@ -406,7 +466,9 @@ final class ViewTargets {
     }
 
     private void observeDisplays(Context context) {
-        DisplayManager displays = context.getApplicationContext().getSystemService(DisplayManager.class);
+        Context application = context.getApplicationContext();
+        if (application == null) return;
+        DisplayManager displays = application.getSystemService(DisplayManager.class);
         if (displays == null) return;
         displays.registerDisplayListener(new DisplayManager.DisplayListener() {
             @Override public void onDisplayAdded(int id) { refreshTargets(); }

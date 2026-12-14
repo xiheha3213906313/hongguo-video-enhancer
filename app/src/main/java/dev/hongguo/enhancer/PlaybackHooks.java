@@ -8,10 +8,6 @@ import android.database.ContentObserver;
 import android.database.Cursor;
 import android.graphics.Rect;
 import android.media.MediaCodec;
-import android.media.MediaCodecInfo;
-import android.media.MediaCrypto;
-import android.media.MediaDescrambler;
-import android.media.MediaFormat;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
@@ -20,7 +16,6 @@ import android.os.PowerManager;
 import android.util.Log;
 import android.view.Surface;
 import android.view.SurfaceHolder;
-import android.view.TextureView;
 import android.view.View;
 
 import java.lang.ref.WeakReference;
@@ -29,8 +24,9 @@ import java.lang.reflect.Member;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.List;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -41,7 +37,7 @@ import de.robv.android.xposed.XSharedPreferences;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 
-final class PlaybackHooks {
+final class PlaybackHooks implements CodecObserver.Listener {
     private static final String TAG = ModuleEntry.TAG;
     private static final String SWAP = "hongguo.surface.swap";
     private static final String REUSED = "hongguo.surface.reused";
@@ -65,13 +61,17 @@ final class PlaybackHooks {
     private final ThreadLocal<Boolean> restoring = new ThreadLocal<>();
     private final ViewTargets targets;
     private final PlaybackComparison comparison;
-    private final Class<?> textureSurfaceClass;
-    private final NativePlaybackWindow nativeWindow;
+    private final Set<Class<?>> installed = new HashSet<>();
+    private volatile Class<?> textureSurfaceClass;
+    private volatile Class<?> engineClass;
+    private volatile Class<?> playerClass;
+    private volatile NativePlaybackWindow nativeWindow;
+    private String lastRoutes;
     private final String apkPath;
     private XSharedPreferences legacySettings;
     private UpscaleModel comparisonModel;
     private Settings savedSettings;
-    private volatile Settings latest;
+    private volatile Settings latest = Settings.DEFAULT;
     private boolean observingSettings;
     private boolean observingActivities;
 
@@ -80,6 +80,7 @@ final class PlaybackHooks {
         volatile long nominalFrameInterval;
         volatile boolean protectedOrHdr;
         volatile boolean textureHdr;
+        volatile CodecBinding codec;
         volatile boolean remoteSdr;
         volatile Session session;
 
@@ -87,10 +88,20 @@ final class PlaybackHooks {
     }
 
     private record Swap(Session previous, Session replacement, Surface original) {}
-    private record CodecBinding(Engine engine, Session directSession) {}
+    private static final class CodecBinding {
+        final WeakReference<Surface> display;
+        volatile PlaybackFormat format;
+        volatile Engine engine;
+        volatile boolean started;
+
+        CodecBinding(Surface surface, PlaybackFormat format) {
+            display = new WeakReference<>(surface);
+            this.format = format;
+        }
+    }
 
     private enum OutputPath {
-        PLAYER("TTPlayer"), TEXTURE("TextureRender"), WINDOW("TTWindowClient");
+        PLAYER("TTPlayer"), TEXTURE("TextureRender"), WINDOW("TTWindowClient"), CODEC("MediaCodec");
 
         final String label;
 
@@ -103,32 +114,59 @@ final class PlaybackHooks {
         comparison = BuildConfig.DEBUG && "debug".equals(BuildConfig.BUILD_TYPE)
                 ? new PlaybackComparison(this::comparisonVideo, () -> latest.model(), this::selectComparisonModel)
                 : null;
-        Class<?> engine = XposedHelpers.findClassIfExists(ModuleEntry.ENGINE, loader);
-        Class<?> player = XposedHelpers.findClassIfExists(ModuleEntry.PLAYER, loader);
-        textureSurfaceClass = XposedHelpers.findClassIfExists(ModuleEntry.VIDEO_SURFACE, loader);
-        nativeWindow = player == null ? null : NativePlaybackWindow.find(loader, player);
-        if (engine == null || player == null) {
-            Diagnostics.warning("TTVideoEngine unavailable; original playback", null);
-            return;
-        }
-
-        Application app = AndroidAppHelper.currentApplication();
-        if (app != null) {
-            observeActivities(app);
-        } else {
-            XposedBridge.hookAllMethods(Application.class, "attach", new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam param) {
-                    if (!param.hasThrowable() && param.thisObject instanceof Application attached
-                            && Settings.TARGET.equals(attached.getPackageName())) observeActivities(attached);
+        ModuleEntry.optional("application attach", () ->
+                hookMethods(Application.class, "attach", new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (!param.hasThrowable() && param.thisObject instanceof Application attached
+                        && Settings.TARGET.equals(attached.getPackageName())) {
+                    observeActivities(attached);
+                    discover(attached.getClassLoader());
                 }
-            });
+            }
+        }));
+        Application app = AndroidAppHelper.currentApplication();
+        if (app != null) observeActivities(app);
+        ModuleEntry.optional("MediaCodec", () -> CodecObserver.install(this));
+        discover(loader);
+    }
+
+    // Hongguo can install its player loader after handleLoadPackage. Missing optional types
+    // must never disable other playback routes or cause duplicate hook registration.
+    private synchronized void discover(ClassLoader loader) {
+        if (loader == null) return;
+        if (engineClass == null) engineClass = ModuleEntry.find(loader, ModuleEntry.ENGINE);
+        if (playerClass == null) playerClass = ModuleEntry.find(loader, ModuleEntry.PLAYER);
+        if (textureSurfaceClass == null) textureSurfaceClass = ModuleEntry.find(loader, ModuleEntry.VIDEO_SURFACE);
+        if (playerClass != null && nativeWindow == null) {
+            ModuleEntry.optional("TTWindowClient lookup", () -> nativeWindow = NativePlaybackWindow.find(loader, playerClass));
         }
-        hookEngine(engine);
-        hookPlayer(player);
-        if (textureSurfaceClass != null) hookTextureOutput(textureSurfaceClass);
-        if (nativeWindow != null) hookNativeWindow();
-        hookCodecs();
-        Diagnostics.info("TTPlayer surface hooks installed");
+        if (engineClass != null && installed.add(engineClass)) {
+            ModuleEntry.optional("TTVideoEngine", () -> hookEngine(engineClass));
+        }
+        if (playerClass != null && installed.add(playerClass)) {
+            ModuleEntry.optional("TTPlayer", () -> hookPlayer(playerClass));
+        }
+        if (textureSurfaceClass != null && installed.add(textureSurfaceClass)) {
+            ModuleEntry.optional("TextureRender", () -> hookTextureOutput(textureSurfaceClass));
+        }
+        if (nativeWindow != null && installed.add(nativeWindow.type)) {
+            ModuleEntry.optional("TTWindowClient", this::hookNativeWindow);
+        }
+        String routes = "engine=" + (engineClass != null) + " player=" + (playerClass != null)
+                + " texture=" + (textureSurfaceClass != null) + " window=" + (nativeWindow != null);
+        if (!routes.equals(lastRoutes)) {
+            lastRoutes = routes;
+            Diagnostics.info("playback classes " + routes);
+        }
+    }
+
+    private static Set<XC_MethodHook.Unhook> hookMethods(Class<?> type, String method, XC_MethodHook callback) {
+        try {
+            return XposedBridge.hookAllMethods(type, method, callback);
+        } catch (LinkageError | RuntimeException unavailable) {
+            Diagnostics.warning("optional hook unavailable: " + type.getName() + "." + method, unavailable);
+            return Collections.emptySet();
+        }
     }
 
     private void hookEngine(Class<?> type) {
@@ -155,46 +193,49 @@ final class PlaybackHooks {
                 else bindingEngine.remove();
             }
         };
-        XposedBridge.hookAllMethods(type, "_doSetSurface", binding);
-        XposedBridge.hookAllMethods(type, "_doSetSurfaceTimeOut", binding);
-        XposedBridge.hookAllMethods(type, "_doSetSurfaceHolder", binding);
-        XposedBridge.hookAllMethods(type, "_doExternalWindowUseSurface", binding);
-        if (nativeWindow != null) XposedBridge.hookAllMethods(type, "_doSetWindowClient", binding);
-        XposedBridge.hookAllMethods(type, "_doSetPlayerSurface", binding);
-        XposedBridge.hookAllMethods(type, "_doSetPlayerSurfaceTimeOut", binding);
-        XposedBridge.hookAllMethods(type, "setDisplayVideoSize", new XC_MethodHook() {
+        hookMethods(type, "setSurface", binding);
+        hookMethods(type, "setSurfaceSync", binding);
+        hookMethods(type, "setSurfaceHolder", binding);
+        hookMethods(type, "_doSetSurface", binding);
+        hookMethods(type, "_doSetSurfaceTimeOut", binding);
+        hookMethods(type, "_doSetSurfaceHolder", binding);
+        hookMethods(type, "_doExternalWindowUseSurface", binding);
+        hookMethods(type, "_doSetWindowClient", binding);
+        hookMethods(type, "_doSetPlayerSurface", binding);
+        hookMethods(type, "_doSetPlayerSurfaceTimeOut", binding);
+        hookMethods(type, "setDisplayVideoSize", new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 updateEngineSource(engine(param.thisObject), param.args);
             }
         });
-        XposedBridge.hookAllMethods(type, "onMediaPlayerVideoSizeChanged", new XC_MethodHook() {
+        hookMethods(type, "onMediaPlayerVideoSizeChanged", new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 if (param.args.length == 3) updateEngineSource(engine(param.thisObject), param.args[1], param.args[2]);
             }
         });
-        if (textureSurfaceClass != null) {
-            XposedBridge.hookAllMethods(type, "initTextureRender", new XC_MethodHook() {
-                @Override protected void afterHookedMethod(MethodHookParam param) {
-                    if (param.getResult() instanceof Surface surface && isTextureInput(surface)) {
-                        textureEngines.put(surface, engine(param.thisObject));
-                    }
+        hookMethods(type, "initTextureRender", new XC_MethodHook() {
+            @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (param.getResult() instanceof Surface surface && isTextureInput(surface)) {
+                    textureEngines.put(surface, engine(param.thisObject));
                 }
-            });
-            XposedBridge.hookAllMethods(type, "_setHDRInfoToTexturerender", new XC_MethodHook() {
-                @Override protected void beforeHookedMethod(MethodHookParam param) {
-                    if (param.args.length != 2 || !(param.args[1] instanceof Integer hdrType)) return;
-                    Engine engine = engine(param.thisObject);
-                    engine.textureHdr = hdrType > 0;
-                    Session session = engine.session;
-                    if (engine.textureHdr && session != null) session.returnToOriginal("HDR 视频");
-                }
-            });
-        }
-        XposedBridge.hookAllMethods(type, "_logFirstFrame", new XC_MethodHook() {
+            }
+        });
+        hookMethods(type, "_setHDRInfoToTexturerender", new XC_MethodHook() {
+            @Override protected void beforeHookedMethod(MethodHookParam param) {
+                if (param.args.length != 2 || !(param.args[1] instanceof Integer hdrType)) return;
+                Engine engine = engine(param.thisObject);
+                engine.textureHdr = hdrType > 0;
+                Session session = engine.session;
+                if (engine.textureHdr && session != null) session.returnToOriginal("HDR 视频");
+            }
+        });
+        hookMethods(type, "_logFirstFrame", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 Session current = engine(param.thisObject).session;
                 Render render = current == null ? null : current.render;
-                if (render != null) render.renderer.expectFirstFrame(1200);
+                if (render != null && current.playing && current.foreground && current.target.visible) {
+                    render.renderer.expectFirstFrame(1200);
+                }
             }
         });
     }
@@ -224,6 +265,7 @@ final class PlaybackHooks {
     }
 
     private static void restrictEngine(Engine engine, String reason) {
+        engine.remoteSdr = false;
         engine.protectedOrHdr = true;
         Session session = engine.session;
         if (session != null) session.returnToOriginal(reason);
@@ -231,9 +273,9 @@ final class PlaybackHooks {
 
     private void hookPlayer(Class<?> type) {
         XC_MethodHook output = outputHook(false, null);
-        XposedBridge.hookAllMethods(type, "setVideoSurface", output);
-        XposedBridge.hookAllMethods(type, "setVideoSurfaceTimeOut", output);
-        XposedBridge.hookAllMethods(type, "start", new XC_MethodHook() {
+        hookMethods(type, "setVideoSurface", output);
+        hookMethods(type, "setVideoSurfaceTimeOut", output);
+        hookMethods(type, "start", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 Session session = sessionForPlayer(param.thisObject);
                 if (session != null && !param.hasThrowable() && setterSucceeded(param.getResult())) {
@@ -249,9 +291,9 @@ final class PlaybackHooks {
                 }
             }
         };
-        XposedBridge.hookAllMethods(type, "pause", stop);
-        XposedBridge.hookAllMethods(type, "stop", stop);
-        XposedBridge.hookAllMethods(type, "seekTo", new XC_MethodHook() {
+        hookMethods(type, "pause", stop);
+        hookMethods(type, "stop", stop);
+        hookMethods(type, "seekTo", new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 Session session = sessionForPlayer(param.thisObject);
                 Render active = session == null ? null : session.render;
@@ -268,9 +310,9 @@ final class PlaybackHooks {
                 if (session != null) session.close("player " + param.method.getName());
             }
         };
-        XposedBridge.hookAllMethods(type, "release", release);
-        XposedBridge.hookAllMethods(type, "prevClose", release);
-        XposedBridge.hookAllMethods(type, "reset", new XC_MethodHook() {
+        hookMethods(type, "release", release);
+        hookMethods(type, "prevClose", release);
+        hookMethods(type, "reset", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 Session session = sessionForPlayer(param.thisObject);
                 if (session != null && !param.hasThrowable() && setterSucceeded(param.getResult())) {
@@ -278,7 +320,7 @@ final class PlaybackHooks {
                 }
             }
         });
-        XposedBridge.hookAllMethods(type, "prepare", new XC_MethodHook() {
+        hookMethods(type, "prepare", new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 Session session = players.get(param.thisObject);
                 if (session != null) session.rebindAfterReset(param.thisObject);
@@ -287,18 +329,25 @@ final class PlaybackHooks {
     }
 
     private void hookTextureOutput(Class<?> type) {
-        Class<?> texture = XposedHelpers.findClassIfExists(ModuleEntry.VIDEO_SURFACE_TEXTURE, type.getClassLoader());
+        Class<?> texture = ModuleEntry.find(type.getClassLoader(), ModuleEntry.VIDEO_SURFACE_TEXTURE);
         Method update = texture == null ? null : XposedHelpers.findMethodExactIfExists(texture, "updateSurface", Surface.class);
         Field owner = texture == null ? null : XposedHelpers.findFieldIfExists(texture, "mOffScreenSurface");
+        boolean hooked = false;
         if (update != null && owner != null && type.isAssignableFrom(owner.getType())) {
-            // The renderer's reset message removes the temporary extra surface, then calls updateSurface directly.
-            XposedBridge.hookMethod(update, outputHook(true, owner));
-            Diagnostics.info("TextureRender display hook installed via VideoSurfaceTexture.updateSurface");
-        } else {
-            if (XposedBridge.hookAllMethods(type, "updateRenderSurface", outputHook(true, null)).isEmpty()) return;
+            // A renderer reset can call updateSurface directly.
+            try {
+                XposedBridge.hookMethod(update, outputHook(true, owner));
+                hooked = true;
+                Diagnostics.info("TextureRender display hook installed via VideoSurfaceTexture.updateSurface");
+            } catch (LinkageError | RuntimeException unavailable) {
+                Diagnostics.warning("TextureRender updateSurface hook unavailable", unavailable);
+            }
+        }
+        if (!hooked) {
+            if (hookMethods(type, "updateRenderSurface", outputHook(true, null)).isEmpty()) return;
             Diagnostics.info("TextureRender display hook installed via VideoSurface.updateRenderSurface");
         }
-        XposedBridge.hookAllMethods(type, "setExtraRenderSurface", new XC_MethodHook() {
+        hookMethods(type, "setExtraRenderSurface", new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 if (param.args.length != 2 || !(param.args[0] instanceof Surface surface)) return;
                 ViewTargets.Destination destination = targets.get(surface);
@@ -309,7 +358,7 @@ final class PlaybackHooks {
                         + (target == null ? " view=unregistered" : " " + describe(target)));
             }
         });
-        XposedBridge.hookAllMethods(type, "getRenderSurface", new XC_MethodHook() {
+        hookMethods(type, "getRenderSurface", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 if (!(param.getResult() instanceof Surface input)) return;
                 Session session = decoderInputs.get(input);
@@ -322,12 +371,12 @@ final class PlaybackHooks {
                 }
             }
         });
-        XposedBridge.hookAllMethods(type, "updateTexDimension", new XC_MethodHook() {
+        hookMethods(type, "updateTexDimension", new XC_MethodHook() {
             @Override protected void beforeHookedMethod(MethodHookParam param) {
                 updateEngineSource(textureEngines.get(param.thisObject), param.args);
             }
         });
-        XposedBridge.hookAllMethods(type, "release", new XC_MethodHook() {
+        hookMethods(type, "release", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 textureEngines.remove(param.thisObject);
                 Session session = players.remove(param.thisObject);
@@ -337,7 +386,7 @@ final class PlaybackHooks {
     }
 
     private void hookNativeWindow() {
-        XposedBridge.hookAllMethods(nativeWindow.type, "bindPlayer", new XC_MethodHook() {
+        hookMethods(nativeWindow.type, "bindPlayer", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
                 if (!param.hasThrowable() && param.args.length == 1 && param.args[0] != null) {
                     adoptWindow(param.thisObject, param.args[0], null);
@@ -352,8 +401,9 @@ final class PlaybackHooks {
                 }
             }
         });
-        XposedBridge.hookAllMethods(nativeWindow.type, "windowDestroyInternal", new XC_MethodHook() {
+        hookMethods(nativeWindow.type, "windowDestroyInternal", new XC_MethodHook() {
             @Override protected void afterHookedMethod(MethodHookParam param) {
+                if (Boolean.TRUE.equals(restoring.get())) return;
                 Object player = nativeWindow.player(param.thisObject);
                 WeakReference<Object> binding = player == null ? null : playerWindows.get(player);
                 if (binding != null && binding.get() == param.thisObject) playerWindows.remove(player, binding);
@@ -376,7 +426,9 @@ final class PlaybackHooks {
             if (engine == null) engine = windowEngines.get(window);
             if (engine == null) engine = playerEngines.get(player);
             if (engine == null && original != null) engine = displayEngine(original);
-            if (engine != null) windowEngines.put(window, engine);
+            if (engine == null) engine = new Engine();
+            windowEngines.put(window, engine);
+            playerEngines.put(player, engine);
 
             Session old = players.get(window);
             long handle = nativeWindow.handle(window);
@@ -481,11 +533,22 @@ final class PlaybackHooks {
         if (decoderInputs.containsKey(original)) return;
 
         // TextureRender consumes the decoder output and exposes a separate display setter.
+        if (textureOutput && !(outputOwner instanceof Surface)) return;
         Surface textureInput = textureOutput ? (Surface) outputOwner : isTextureInput(original) ? original : null;
         Engine source = bindingEngine.get();
         if (source == null && textureInput != null) source = textureEngines.get(textureInput);
         if (source == null && !textureOutput) source = playerEngines.get(param.thisObject);
         if (source == null && original != null) source = displayEngine(original);
+        if (source == null && original != null) {
+            ViewTargets.Destination existing = targets.get(original);
+            Session session = existing == null ? null : outputs.get(existing.target());
+            if (session != null && session.original == original && session.path == OutputPath.CODEC) {
+                source = session.engine;
+            }
+        }
+        if (source == null && original != null && (textureInput != null || targets.get(original) != null)) {
+            source = new Engine();
+        }
         if (source != null) {
             if (textureInput != null) textureEngines.put(textureInput, source);
             if (!textureOutput) playerEngines.put(param.thisObject, source);
@@ -538,23 +601,15 @@ final class PlaybackHooks {
                     : "secure surface"));
             return null;
         }
-        Activity activity = target.activity();
-        PlaybackScene scene = activity == null ? null : PlaybackScene.forActivity(activity.getClass().getName());
-        View view = target.view();
-        // Hongguo tags its pooled video views before attaching them to a playback window.
-        boolean waitForHost = path == OutputPath.TEXTURE && view instanceof TextureView
-                && "VIDEO_VIEW_TAG".equals(view.getTag());
-        if (scene == null && (activity != null || !waitForHost)) {
+        PlaybackScene.Host host = target.host();
+        if (host == PlaybackScene.Host.REJECT) {
             Diagnostics.info("original: unsupported activity via " + setter.getName() + " " + describe(target));
             return null;
         }
-        if (target.screen == null) {
-            if (!waitForHost) {
-                Diagnostics.info("original: display not ready via " + setter.getName() + " " + describe(target));
-                return null;
-            }
-            scene = null;
-        }
+        // The player can attach a pooled video view after it installs the display surface.
+        PlaybackScene scene = host == PlaybackScene.Host.ACCEPT && (path != OutputPath.CODEC
+                || PlaybackScene.codecTarget(target.tagged, target.viewport, target.screen))
+                ? PlaybackScene.forActivity(target.activityName()) : null;
         Application app = AndroidAppHelper.currentApplication();
         if (app == null) return null;
         if (source == null || source.restricted()) {
@@ -632,21 +687,25 @@ final class PlaybackHooks {
     }
 
     private Object callOriginal(Member method, Object player, Object[] args) throws Throwable {
+        Boolean previous = restoring.get();
         restoring.set(true);
         try {
             return XposedBridge.invokeOriginalMethod(method, player, args);
         } catch (java.lang.reflect.InvocationTargetException failure) {
             throw failure.getCause();
         } finally {
-            restoring.remove();
+            if (previous == null) restoring.remove();
+            else restoring.set(previous);
         }
     }
 
     private static boolean setterSucceeded(Object result) {
+        if (result instanceof Boolean success) return success;
         return !(result instanceof Integer code) || code >= 0;
     }
 
     private synchronized void observeActivities(Application app) {
+        Diagnostics.attach(app);
         if (observingActivities) return;
         app.registerActivityLifecycleCallbacks(new Application.ActivityLifecycleCallbacks() {
             @Override public void onActivityPreCreated(Activity activity, Bundle state) {
@@ -654,10 +713,12 @@ final class PlaybackHooks {
             }
 
             @Override public void onActivityCreated(Activity activity, Bundle state) {
+                discover(activity.getClassLoader());
                 targets.activityCreated(activity);
             }
 
             @Override public void onActivityResumed(Activity activity) {
+                discover(activity.getClassLoader());
                 targets.activityCreated(activity);
                 refreshSettings(app);
                 targets.refreshTargets();
@@ -679,7 +740,11 @@ final class PlaybackHooks {
                     if (session.target.activity() != activity) continue;
                     session.foreground = false;
                     Render active = session.render;
-                    if (active != null) active.renderer.resetRemote();
+                    session.owner.removeCallbacks(session.originalStatus);
+                    if (active != null) {
+                        active.renderer.cancelFirstFrameWatchdog();
+                        active.renderer.resetRemote();
+                    }
                 }
                 if (comparison != null) comparison.pause(activity);
             }
@@ -742,9 +807,12 @@ final class PlaybackHooks {
                 if (active != null) {
                     if (!visible) active.renderer.resetRemote();
                     active.renderer.resetPerformance();
-                    if (visible && session.playing) active.renderer.expectFirstFrame(6000);
-                    else if (!visible) active.renderer.cancelFirstFrameWatchdog();
-                } else if (visible) session.showOriginal();
+                    if (visible && session.playing && session.target.visible) active.renderer.expectFirstFrame(6000);
+                    else active.renderer.cancelFirstFrameWatchdog();
+                } else if (visible) {
+                    session.applyLatest();
+                    session.showOriginal();
+                }
                 if (!visible) {
                     session.owner.removeCallbacks(session.originalStatus);
                 }
@@ -777,106 +845,151 @@ final class PlaybackHooks {
         }
     }
 
-    private void hookCodecs() {
-        XposedBridge.hookAllMethods(MediaCodec.class, "configure", new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam param) {
-                if (param.args.length < 3 || !(param.args[0] instanceof MediaFormat format)
-                        || !(param.args[1] instanceof Surface surface)) return;
-                Session decoder = decoderInputs.get(surface);
-                Session session = decoder;
-                Engine engine = textureEngines.get(surface);
-                if (engine == null && session == null) {
-                    ViewTargets.Destination destination = targets.get(surface);
-                    session = destination == null ? null : outputs.get(destination.target());
-                    if (session != null && session.original != surface) session = null;
-                    if (session == null && destination != null) engine = displayEngine(surface);
-                }
-                if (session != null) engine = session.engine;
-                if (engine == null) return;
-                CodecBinding binding = new CodecBinding(engine, session);
-                codecs.put((MediaCodec) param.thisObject, binding);
-                engine.remoteSdr = false;
-                boolean restricted = hdr(format) || securePlayback(format)
-                        || ((MediaCodec) param.thisObject).getName().endsWith(".secure");
-                for (Object arg : param.args) {
-                    if (arg instanceof MediaCrypto || arg instanceof MediaDescrambler) restricted = true;
-                }
-                if (restricted) {
-                    restrictEngine(engine, "受保护或 HDR 视频");
-                    if (decoder != null && decoder.path != OutputPath.TEXTURE) {
-                        param.args[1] = decoder.original;
-                        decoder.returnToOriginal("受保护或 HDR 视频");
-                    }
-                    return;
-                }
-                updateSource(binding, format);
-                param.setObjectExtra("hongguo.remote.sdr", engine);
+    private Engine engineForSurface(Surface surface) {
+        Session decoder = decoderInputs.get(surface);
+        if (decoder != null) return decoder.engine;
+        if (isTextureInput(surface)) {
+            synchronized (textureEngines) {
+                return textureEngines.computeIfAbsent(surface, ignored -> new Engine());
             }
-            @Override protected void afterHookedMethod(MethodHookParam param) {
-                if (!param.hasThrowable() && param.getObjectExtra("hongguo.remote.sdr") instanceof Engine engine) {
-                    engine.remoteSdr = true;
-                }
-            }
-        });
-        XposedBridge.hookAllMethods(MediaCodec.class, "getOutputFormat", new XC_MethodHook() {
-            @Override protected void afterHookedMethod(MethodHookParam param) {
-                CodecBinding binding = codecs.get(param.thisObject);
-                if (binding == null || !(param.getResult() instanceof MediaFormat format)) return;
-                if (hdr(format)) {
-                    restrictEngine(binding.engine(), "HDR 视频");
-                } else {
-                    updateSource(binding, format);
-                }
-            }
-        });
-        XposedBridge.hookAllMethods(MediaCodec.class, "flush", new XC_MethodHook() {
-            @Override protected void beforeHookedMethod(MethodHookParam param) {
-                CodecBinding binding = codecs.get(param.thisObject);
-                Session session = binding == null ? null : binding.engine().session;
-                Render active = session == null ? null : session.render;
+        }
+        ViewTargets.Destination destination = targets.get(surface);
+        Session session = destination == null ? null : outputs.get(destination.target());
+        return session != null && session.original == surface ? session.engine : displayEngine(surface);
+    }
+
+    @Override public Surface configuring(Surface surface, PlaybackFormat metadata) {
+        Engine engine = engineForSurface(surface);
+        if (engine != null) {
+            // A new decoder must establish its own SDR status before it can send anything.
+            engine.remoteSdr = false;
+            if (metadata.restricted()) restrictEngine(engine, "受保护或 HDR 视频");
+        }
+        Session decoder = decoderInputs.get(surface);
+        if (metadata.restricted() && decoder != null) {
+            decoder.returnToOriginal("受保护或 HDR 视频");
+            return decoder.original;
+        }
+        return surface;
+    }
+
+    @Override public void configured(MediaCodec codec, Surface surface, PlaybackFormat metadata) {
+        ended(codec);
+        CodecBinding binding = new CodecBinding(surface, metadata);
+        codecs.put(codec, binding);
+        associate(binding, engineForSurface(surface));
+    }
+
+    private void associate(CodecBinding binding, Engine engine) {
+        binding.engine = engine;
+        if (engine == null) return;
+        engine.codec = binding;
+        engine.protectedOrHdr = binding.format.restricted();
+        applyMetadata(binding);
+    }
+
+    private static void applyMetadata(CodecBinding binding) {
+        Engine engine = binding.engine;
+        if (engine == null || engine.codec != binding) return;
+        PlaybackFormat format = binding.format;
+        if (format.restricted()) {
+            engine.remoteSdr = false;
+            restrictEngine(engine, "受保护或 HDR 视频");
+            return;
+        }
+        engine.remoteSdr = format.sdr();
+        if (format.size() != null) updateEngineSource(engine, format.size());
+        engine.nominalFrameInterval = format.interval();
+        Session session = engine.session;
+        if (session != null && session.path != OutputPath.TEXTURE) {
+            session.codecSize = format.size();
+            session.nominalFrameInterval = format.interval();
+        }
+    }
+
+    @Override public boolean observes(MediaCodec codec) {
+        return codecs.containsKey(codec);
+    }
+
+    @Override public void outputFormat(MediaCodec codec, PlaybackFormat format) {
+        CodecBinding binding = codecs.get(codec);
+        if (binding == null) return;
+        PlaybackFormat previous = binding.format;
+        binding.format = previous.updated(format);
+        if (previous.equals(binding.format)) return;
+        applyMetadata(binding);
+        if (binding.started && previous.size() == null) adoptCodec(codec, binding);
+    }
+
+    @Override public void started(MediaCodec codec) {
+        CodecBinding binding = codecs.get(codec);
+        if (binding == null) return;
+        binding.started = true;
+        adoptCodec(codec, binding);
+    }
+
+    @Override public void outputSurface(MediaCodec codec, Surface surface) {
+        if (Boolean.TRUE.equals(restoring.get())) return;
+        CodecBinding old = codecs.get(codec);
+        if (old == null) return;
+        Session direct = players.get(codec);
+        if (direct != null && decoderInputs.get(surface) == direct) return;
+        ended(codec);
+        CodecBinding replacement = new CodecBinding(surface, old.format);
+        replacement.started = old.started;
+        codecs.put(codec, replacement);
+        associate(replacement, engineForSurface(surface));
+        if (replacement.started) adoptCodec(codec, replacement);
+    }
+
+    // Keep the fallback out of configure(). Only switch a running decoder,
+    // and only if there is no TTPlayer/TextureRender owner already driving the same window.
+    private void adoptCodec(MediaCodec codec, CodecBinding binding) {
+        Surface original = binding.display.get();
+        if (original == null || !original.isValid() || binding.format.restricted()
+                || binding.format.size() == null || decoderInputs.containsKey(original)
+                || isTextureInput(original) || players.containsKey(codec)) return;
+        ViewTargets.Destination destination = targets.get(original);
+        if (destination == null || outputs.containsKey(destination.target())) return;
+        ViewTargets.Target target = destination.target();
+        if (target.secure || target.host() == PlaybackScene.Host.REJECT) return;
+        Method setter = XposedHelpers.findMethodExactIfExists(MediaCodec.class, "setOutputSurface", Surface.class);
+        if (setter == null) return;
+        if (binding.engine == null) associate(binding, new Engine());
+        if (binding.engine.codec != binding || binding.engine.session != null) return;
+        Session next = eligibleSession(codec, codec, setter, new Object[]{original}, original,
+                binding.engine, OutputPath.CODEC);
+        if (next != null && codecs.get(codec) == binding && !outputs.containsKey(target)) {
+            bindSession(codec, next, null);
+        }
+    }
+
+    @Override public void flushed(MediaCodec codec) {
+        CodecBinding binding = codecs.get(codec);
+        Engine engine = binding == null ? null : binding.engine;
+        Session session = engine == null || engine.codec != binding ? null : engine.session;
+        Render active = session == null ? null : session.render;
+        if (active != null) active.renderer.resetRemote();
+    }
+
+    @Override public void ended(MediaCodec codec) {
+        CodecBinding binding = codecs.remove(codec);
+        if (binding == null) return;
+        Engine engine = binding.engine;
+        if (engine != null && engine.codec == binding) {
+            engine.remoteSdr = false;
+            engine.codec = null;
+            Session session = engine.session;
+            if (session != null) {
+                session.codecSize = null;
+                Render active = session.render;
                 if (active != null) active.renderer.resetRemote();
             }
-        });
-        XposedBridge.hookAllMethods(MediaCodec.class, "release", new XC_MethodHook() {
-            @Override protected void afterHookedMethod(MethodHookParam param) { codecs.remove(param.thisObject); }
-        });
-    }
-
-    private static boolean hdr(MediaFormat format) {
-        int transfer = formatInteger(format, MediaFormat.KEY_COLOR_TRANSFER);
-        return transfer == MediaFormat.COLOR_TRANSFER_HLG || transfer == MediaFormat.COLOR_TRANSFER_ST2084;
-    }
-
-    private static boolean securePlayback(MediaFormat format) {
-        try {
-            return format.getFeatureEnabled(MediaCodecInfo.CodecCapabilities.FEATURE_SecurePlayback);
-        } catch (IllegalArgumentException absent) {
-            return false;
         }
+        Session direct = players.get(codec);
+        if (direct != null && direct.path == OutputPath.CODEC) direct.close("decoder stopped or changed surface");
     }
 
-    private static int formatInteger(MediaFormat format, String key) {
-        return format.containsKey(key) ? format.getInteger(key) : 0;
-    }
-
-    private static void updateSource(CodecBinding binding, MediaFormat format) {
-        Session session = binding.directSession();
-        int width = formatInteger(format, MediaFormat.KEY_WIDTH);
-        int height = formatInteger(format, MediaFormat.KEY_HEIGHT);
-        if (width > 0 && height > 0) {
-            Resolution.Size size = new Resolution.Size(width, height);
-            if (session == null) updateEngineSource(binding.engine(), size);
-            else session.codecSize = size;
-        }
-        if (Build.VERSION.SDK_INT >= 29 && format.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-            Number fps = format.getNumber(MediaFormat.KEY_FRAME_RATE);
-            if (fps != null && fps.doubleValue() >= 10 && fps.doubleValue() <= 240) {
-                long interval = Math.round(1_000_000_000d / fps.doubleValue());
-                if (session == null) binding.engine().nominalFrameInterval = interval;
-                else session.nominalFrameInterval = interval;
-            }
-        }
-    }
 
     private void viewSecured(ViewTargets.Target target) {
         if (comparison != null) comparison.invalidate();
@@ -888,13 +1001,21 @@ final class PlaybackHooks {
     private void targetChanged(ViewTargets.Target target) {
         Session session = outputs.get(target);
         if (session == null) return;
-        Render render = session.render;
-        if (render != null) {
-            if (!target.visible) render.renderer.resetRemote();
-            render.renderer.screenChanged();
+        Render active = session.render;
+        boolean eligible = session.hostReady();
+        if (!eligible) session.awaitingHost = true;
+        if (active != null) {
+            if (eligible && target.visible && session.playing && session.foreground) {
+                active.renderer.expectFirstFrame(6000);
+                active.renderer.screenChanged();
+            } else {
+                active.renderer.cancelFirstFrameWatchdog();
+                active.renderer.resetRemote();
+            }
         }
-        else if (session.awaitingHost) session.owner.post(session::applyLatest);
-        else session.owner.post(session::showOriginal);
+        if (!eligible && active == null) return;
+        if (session.awaitingHost) session.owner.post(session::applyLatest);
+        else if (active == null && target.visible) session.owner.post(session::showOriginal);
     }
 
     private static String describe(ViewTargets.Target target) {
@@ -906,7 +1027,27 @@ final class PlaybackHooks {
 
     private void surfaceDestroyed(ViewTargets.Target target, String reason) {
         Session session = outputs.get(target);
-        if (session != null && session.generation != target.generation) session.close(reason);
+        if (session == null || session.generation == target.generation) return;
+        // A SurfaceTexture can move between pooled TextureViews without a new player setter.
+        ViewTargets.Destination next = targets.get(session.original);
+        if (next != null && next.window() == session.window && next.target() != target && session.original.isValid()) {
+            synchronized (players) {
+                if (!session.closed && !outputs.containsKey(next.target()) && outputs.remove(target, session)) {
+                    session.awaitingHost = true;
+                    session.generation = next.generation();
+                    session.target = next.target();
+                    outputs.put(session.target, session);
+                }
+            }
+            if (session.target == next.target()) {
+                Render active = session.render;
+                if (active != null) active.renderer.resetRemote();
+                if (session.target.secure) session.returnToOriginal("安全显示表面");
+                targetChanged(session.target);
+                return;
+            }
+        }
+        session.close(reason);
     }
 
     private ArrayList<Session> sessions() {
@@ -939,8 +1080,8 @@ final class PlaybackHooks {
         final Member setter;
         final Engine engine;
         final Surface original;
-        final int generation;
-        final ViewTargets.Target target;
+        volatile int generation;
+        volatile ViewTargets.Target target;
         final Object window;
         final OutputPath path;
         final Handler owner;
@@ -995,6 +1136,12 @@ final class PlaybackHooks {
 
         boolean destinationValid() { return original.isValid() && target.generation == generation; }
 
+        boolean hostReady() {
+            ViewTargets.Target current = target;
+            return current.host() == PlaybackScene.Host.ACCEPT && (path != OutputPath.CODEC
+                    || PlaybackScene.codecTarget(current.tagged, current.viewport, current.screen));
+        }
+
         @Override public View view() { return target.view(); }
 
         @Override public VideoAlgorithm algorithm() { return comparisonAlgorithm; }
@@ -1007,7 +1154,7 @@ final class PlaybackHooks {
 
         private void recordProcessing(VideoAlgorithm actual) {
             comparisonFrame(actual);
-            if (target.visible) Diagnostics.activeAlgorithm(actual);
+            if (target.visible && foreground && playing) Diagnostics.activeAlgorithm(actual);
         }
 
         Render prepareRender(Settings prefs) {
@@ -1030,7 +1177,9 @@ final class PlaybackHooks {
             Render active = render;
             if (active != null) {
                 active.accept();
-                if (path != OutputPath.PLAYER && target.visible) active.renderer.expectFirstFrame(3000);
+                if (playing && foreground && target.visible) {
+                    active.renderer.expectFirstFrame(path == OutputPath.PLAYER ? 6000 : 3000);
+                }
             } else if (!awaitingHost) {
                 owner.post(originalStatus);
             }
@@ -1046,6 +1195,10 @@ final class PlaybackHooks {
         void playbackReset() {
             if (!current()) return;
             // A reset can change the video while leaving the player's output Surface bound.
+            engine.remoteSdr = false;
+            engine.codec = null;
+            engine.source = null;
+            engine.nominalFrameInterval = 0;
             codecSize = null;
             nominalFrameInterval = 0;
             blockedModel = null;
@@ -1059,7 +1212,7 @@ final class PlaybackHooks {
 
         void rebindAfterReset(Object ownerPlayer) {
             if (!rebindOnPrepare.getAndSet(false) || !current() || restoringOriginal
-                    || target.secure || engine.restricted()) return;
+                    || !hostReady() || target.secure || engine.restricted()) return;
             Render active = render;
             if (active == null || !usesRenderer(latest)) return;
             Object[] enhancedArgs = args.clone();
@@ -1079,7 +1232,7 @@ final class PlaybackHooks {
             Render active = render;
             if (active != null) {
                 if (changed) active.renderer.resetPerformance();
-                if (value) active.renderer.expectFirstFrame(6000);
+                if (value && foreground && target.visible) active.renderer.expectFirstFrame(6000);
                 else {
                     active.renderer.cancelFirstFrameWatchdog();
                     active.renderer.resetRemote();
@@ -1095,7 +1248,8 @@ final class PlaybackHooks {
 
         void showOriginal() {
             owner.removeCallbacks(originalStatus);
-            if (!current() || awaitingHost || render != null || restoringOriginal || !originalBound) return;
+            if (!current() || !playing || !foreground || !target.visible || awaitingHost || render != null
+                    || restoringOriginal || !originalBound) return;
             recordProcessing(VideoAlgorithm.ORIGINAL);
             if (playing) owner.postDelayed(originalStatus, 1000);
         }
@@ -1105,6 +1259,12 @@ final class PlaybackHooks {
         void applyLatest() {
             Settings wanted = latest;
             if (!current() || wanted == null) return;
+            if (!hostReady()) {
+                awaitingHost = true;
+                Render active = render;
+                if (active != null) restore(active, "播放窗口已离开支持页面", false);
+                return;
+            }
             boolean resolvedHost = awaitingHost;
             if (resolvedHost && !resolveHost()) return;
             Settings previous = applied;
@@ -1133,8 +1293,7 @@ final class PlaybackHooks {
         }
 
         private boolean resolveHost() {
-            View view = target.view();
-            if (target.screen == null || view == null || !view.isAttachedToWindow()) return false;
+            if (!hostReady()) return false;
             PlaybackScene scene = PlaybackScene.forActivity(target.activityName());
             if (scene == null) return false;
             name = id + " scene=" + scene.label;
@@ -1150,7 +1309,7 @@ final class PlaybackHooks {
                 blockedModel = wanted.model();
                 return;
             }
-            if (!current() || !wanted.equals(latest) || target.secure || engine.restricted()) {
+            if (!current() || !hostReady() || !wanted.equals(latest) || target.secure || engine.restricted()) {
                 detach(next);
                 if (current()) owner.post(this::applyLatest);
                 return;
@@ -1164,7 +1323,7 @@ final class PlaybackHooks {
                     throw new IllegalStateException("Player rejected the enhancement surface");
                 }
                 next.accept();
-                if (playing && target.visible) next.renderer.expectFirstFrame(3000);
+                if (playing && foreground && target.visible) next.renderer.expectFirstFrame(6000);
                 Diagnostics.info(name + " live bind enhanced settings=" + wanted);
             } catch (Throwable failure) {
                 Diagnostics.warning(name + " live enhancement binding failed", failure);
@@ -1286,21 +1445,25 @@ final class PlaybackHooks {
 
         @Override public Context context() { return session.app; }
         @Override public boolean canStream() {
+            CodecBinding codec = session.engine.codec;
             return canPresent() && session.foreground && session.playing && session.target.visible
-                    && session.engine.remoteSdr;
+                    && !session.awaitingHost && codec != null && codec.started && codec.format.sdr()
+                    && codec == session.engine.codec && session.engine.remoteSdr;
         }
         @Override public Resolution.Size screen() { return session.target.screen; }
+        @Override public Resolution.Size viewport() { return session.target.viewport; }
         @Override public Resolution.Size source() { return session.source(); }
         @Override public long nominalFrameInterval() {
-            return session.path == OutputPath.TEXTURE ? session.engine.nominalFrameInterval : session.nominalFrameInterval;
+            return session.path == OutputPath.TEXTURE || session.nominalFrameInterval <= 0
+                    ? session.engine.nominalFrameInterval : session.nominalFrameInterval;
         }
         @Override public int thermalStatus() {
-            return session.power == null ? 0 : session.power.getCurrentThermalStatus();
+            return Build.VERSION.SDK_INT < 29 || session.power == null ? 0 : session.power.getCurrentThermalStatus();
         }
         @Override public StatusIndicator.Layout statusLayout() { return session.target.statusLayout; }
         @Override public boolean canPresent() {
             return session.render == this && session.current() && !session.restoringOriginal
-                    && !session.target.secure && !session.engine.restricted();
+                    && session.hostReady() && !session.target.secure && !session.engine.restricted();
         }
 
         @Override public void frame(VideoAlgorithm algorithm) {
@@ -1308,7 +1471,9 @@ final class PlaybackHooks {
         }
         @Override public void failed(String reason) {
             session.owner.post(() -> {
-                if (session.render == this && session.current()) session.restore(this, reason, true);
+                if (session.render == this && session.current()) {
+                    session.restore(this, reason, !session.awaitingHost && session.hostReady());
+                }
             });
         }
     }
