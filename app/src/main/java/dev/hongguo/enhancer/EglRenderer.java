@@ -42,6 +42,7 @@ final class EglRenderer {
         int thermalStatus();
         StatusIndicator.Layout statusLayout();
         boolean canPresent();
+        default void checkFirstFrame(Resolution.Size size) {}
         void frame(VideoAlgorithm algorithm);
         void failed(String reason);
     }
@@ -464,6 +465,7 @@ final class EglRenderer {
                 fail("播放输出已换绑", null);
                 return;
             }
+            if (!firstFrame) output.checkFirstFrame(actualWindow);
             long presentation = System.nanoTime();
             // Decoder timestamps can be media PTS or nanoseconds on the monotonic clock.
             if (freshFrame && timestamp > presentation && timestamp - presentation < 20_000_000L) {

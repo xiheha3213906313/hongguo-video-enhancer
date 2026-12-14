@@ -84,9 +84,10 @@ final class ViewTargets {
             boolean wasAttached = attached;
             attached = video.isAttachedToWindow();
             Resolution.Size next = displaySize(video);
-            boolean displayChanged = next != null && !next.equals(screen);
+            boolean displayChanged = !Objects.equals(next, screen);
             if (displayChanged) screen = next;
             Activity host = attached ? findHost(video) : null;
+            if (host != null && host.isDestroyed()) host = null;
             boolean hostChanged = host != lastHost.get();
             if (hostChanged) lastHost = new WeakReference<>(host);
             updatePresentation(displayChanged || hostChanged || wasAttached != attached);
@@ -181,6 +182,11 @@ final class ViewTargets {
 
         Activity activity() { return lastHost.get(); }
 
+        boolean inForeground() {
+            Activity host = activity();
+            return host != null && resumed.contains(host);
+        }
+
         private Activity findHost(View video) {
             if (video.isAttachedToWindow()) {
                 Activity owner = windowActivity(video.getRootView());
@@ -228,7 +234,17 @@ final class ViewTargets {
         activities.add(activity);
     }
 
+    void activityResumed(Activity activity) {
+        activities.add(activity);
+        resumed.add(activity);
+    }
+
+    void activityPaused(Activity activity) {
+        resumed.remove(activity);
+    }
+
     void activityDestroyed(Activity activity) {
+        resumed.remove(activity);
         activities.remove(activity);
     }
 
@@ -246,6 +262,8 @@ final class ViewTargets {
 
     private final Map<View, Target> views = Collections.synchronizedMap(new WeakHashMap<>());
     private final Set<Activity> activities = Collections.synchronizedSet(
+            Collections.newSetFromMap(new WeakHashMap<>()));
+    private final Set<Activity> resumed = Collections.synchronizedSet(
             Collections.newSetFromMap(new WeakHashMap<>()));
     private final Map<Surface, Target> surfaces = Collections.synchronizedMap(new WeakHashMap<>());
     private final Map<Surface, WeakReference<SurfaceTexture>> textureSurfaces =

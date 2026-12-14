@@ -17,6 +17,8 @@ public final class SettingsProvider extends ContentProvider {
     private String lastAlgorithm;
     private boolean reporting;
     private long activeAt;
+    private String module;
+    private long moduleAt;
 
     @Override public boolean onCreate() { return true; }
 
@@ -37,6 +39,15 @@ public final class SettingsProvider extends ContentProvider {
 
     @Override public Bundle call(String method, String arg, Bundle extras) {
         checkCaller();
+        if ("reportModule".equals(method) && Settings.TARGET.equals(getCallingPackage())) {
+            if (arg != null && arg.length() <= 160) {
+                synchronized (this) {
+                    module = arg;
+                    moduleAt = SystemClock.elapsedRealtime();
+                }
+            }
+            return Bundle.EMPTY;
+        }
         if ("reportAlgorithm".equals(method) && Settings.TARGET.equals(getCallingPackage())) {
             reportAlgorithm(arg);
             return Bundle.EMPTY;
@@ -57,10 +68,13 @@ public final class SettingsProvider extends ContentProvider {
     }
 
     private synchronized Cursor active() {
-        MatrixCursor result = new MatrixCursor(new String[]{"algorithm", "active"}, 1);
-        long age = SystemClock.elapsedRealtime() - activeAt;
-        if (lastAlgorithm != null && age < RECENT_TIMEOUT_MS) {
-            result.addRow(new Object[]{lastAlgorithm, reporting && age < ACTIVE_TIMEOUT_MS ? 1 : 0});
+        MatrixCursor result = new MatrixCursor(new String[]{"algorithm", "active", "module"}, 1);
+        long now = SystemClock.elapsedRealtime();
+        long age = now - activeAt;
+        String recent = age < RECENT_TIMEOUT_MS ? lastAlgorithm : null;
+        String loaded = now - moduleAt < RECENT_TIMEOUT_MS ? module : null;
+        if (recent != null || loaded != null) {
+            result.addRow(new Object[]{recent, reporting && age < ACTIVE_TIMEOUT_MS ? 1 : 0, loaded});
         }
         return result;
     }

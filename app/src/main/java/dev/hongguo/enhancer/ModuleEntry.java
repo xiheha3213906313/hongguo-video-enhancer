@@ -66,6 +66,7 @@ public final class ModuleEntry implements IXposedHookLoadPackage, IXposedHookZyg
     }
 
     private synchronized void probe(ClassLoader loader) {
+        Diagnostics.reportModule("诊断版，仅记录播放接口");
         observe(loader, ENGINE, "setSurface", "setSurfaceSync", "setSurfaceHolder",
                 "_doSetPlayerSurface", "_doSetPlayerSurfaceTimeOut", "_doSetSurfaceTimeOut",
                 "_doExternalWindowUseSurface", "_doSetWindowClient", "setDisplayVideoSize");

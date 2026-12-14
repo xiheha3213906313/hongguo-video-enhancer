@@ -34,6 +34,21 @@ final class Diagnostics {
         }
     }
 
+    static void reportModule(String state) {
+        Application app = application;
+        if (app == null || !Settings.TARGET.equals(app.getPackageName())) return;
+        synchronized (LOCK) {
+            worker().post(() -> {
+                try {
+                    app.getContentResolver().call(Settings.URI, "reportModule",
+                            BuildConfig.VERSION_NAME + " · " + state, null);
+                } catch (RuntimeException unavailable) {
+                    // The module can still render if the host cannot resolve the provider.
+                }
+            });
+        }
+    }
+
     static void activeAlgorithm(VideoAlgorithm value) {
         synchronized (LOCK) {
             long now = SystemClock.uptimeMillis();

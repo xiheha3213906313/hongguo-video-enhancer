@@ -90,6 +90,12 @@ class SettingsActivity : ComponentActivity() {
             activeAlgorithm = runCatching {
                 contentResolver.query(Settings.ACTIVE_URI, null, null, null, null)?.use { cursor ->
                     if (!cursor.moveToFirst()) return@use null
+                    if (cursor.isNull(0)) {
+                        val module = cursor.getColumnIndex("module")
+                        return@use if (module >= 0 && !cursor.isNull(module)) {
+                            "红果已加载 ${cursor.getString(module)}"
+                        } else null
+                    }
                     val state = if (cursor.columnCount > 1 && cursor.getInt(1) == 1) "正在处理" else "最近 5 分钟"
                     "$state · ${cursor.getString(0)}"
                 }
@@ -182,7 +188,7 @@ class SettingsActivity : ComponentActivity() {
                             value = model.label,
                             items = MODEL_LABELS,
                             selected = MODELS.indexOf(model),
-                            status = algorithm ?: if (BuildConfig.PROBE_ONLY) null else "最近 5 分钟未收到红果处理记录",
+                            status = algorithm ?: "最近 5 分钟未收到红果记录，请检查 LSPosed 作用域并重启红果",
                         ) { updateSettings(model = MODELS[it]) }
                         SettingsDivider()
                         OptionRow(

@@ -158,6 +158,10 @@ final class PlaybackHooks implements CodecObserver.Listener {
             lastRoutes = routes;
             Diagnostics.info("playback classes " + routes);
         }
+        String component = textureSurfaceClass != null ? "发现 TextureRender"
+                : nativeWindow != null ? "发现 TTWindowClient"
+                : playerClass != null ? "发现 TTPlayer" : "等待系统视频解码器";
+        Diagnostics.reportModule(component);
     }
 
     private static Set<XC_MethodHook.Unhook> hookMethods(Class<?> type, String method, XC_MethodHook callback) {
@@ -719,7 +723,7 @@ final class PlaybackHooks implements CodecObserver.Listener {
 
             @Override public void onActivityResumed(Activity activity) {
                 discover(activity.getClassLoader());
-                targets.activityCreated(activity);
+                targets.activityResumed(activity);
                 refreshSettings(app);
                 targets.refreshTargets();
                 resetVisiblePerformance(activity, true);
@@ -727,6 +731,7 @@ final class PlaybackHooks implements CodecObserver.Listener {
             }
 
             @Override public void onActivityStopped(Activity activity) {
+                targets.activityPaused(activity);
                 resetVisiblePerformance(activity, false);
             }
 
@@ -736,6 +741,7 @@ final class PlaybackHooks implements CodecObserver.Listener {
             }
             @Override public void onActivityStarted(Activity activity) {}
             @Override public void onActivityPaused(Activity activity) {
+                targets.activityPaused(activity);
                 for (Session session : sessions()) {
                     if (session.target.activity() != activity) continue;
                     session.foreground = false;
@@ -801,14 +807,15 @@ final class PlaybackHooks implements CodecObserver.Listener {
         for (Session session : sessions()) {
             if (session.target.activity() != activity) continue;
             session.owner.post(() -> {
-                if (!session.current()) return;
-                session.foreground = visible;
+                if (!session.current() || session.target.activity() != activity) return;
+                session.foreground = visible && session.target.inForeground();
                 Render active = session.render;
                 if (active != null) {
                     if (!visible) active.renderer.resetRemote();
                     active.renderer.resetPerformance();
-                    if (visible && session.playing && session.target.visible) active.renderer.expectFirstFrame(6000);
-                    else active.renderer.cancelFirstFrameWatchdog();
+                    if (session.foreground && session.playing && session.target.visible) {
+                        active.renderer.expectFirstFrame(6000);
+                    } else active.renderer.cancelFirstFrameWatchdog();
                 } else if (visible) {
                     session.applyLatest();
                     session.showOriginal();
@@ -1002,6 +1009,7 @@ final class PlaybackHooks implements CodecObserver.Listener {
         Session session = outputs.get(target);
         if (session == null) return;
         Render active = session.render;
+        session.foreground = target.inForeground();
         boolean eligible = session.hostReady();
         if (!eligible) session.awaitingHost = true;
         if (active != null) {
@@ -1102,7 +1110,7 @@ final class PlaybackHooks implements CodecObserver.Listener {
         private volatile VideoAlgorithm comparisonAlgorithm;
         private boolean originalBound = true;
         volatile boolean playing = true;
-        volatile boolean foreground = true;
+        volatile boolean foreground;
 
         Session(Object outputOwner, Object setterOwner, Member setter, Object[] args, Application app, Engine engine, Surface original,
                 ViewTargets.Destination destination, Settings settings, PlaybackScene scene, OutputPath path) {
@@ -1115,6 +1123,7 @@ final class PlaybackHooks implements CodecObserver.Listener {
             generation = destination.generation();
             this.engine = engine;
             target = destination.target();
+            foreground = target.inForeground();
             window = destination.window();
             this.path = path;
             this.args = args.clone();
@@ -1415,6 +1424,7 @@ final class PlaybackHooks implements CodecObserver.Listener {
     private final class Render implements EglRenderer.Output {
         final Session session;
         final EglRenderer renderer;
+        private boolean reportedLocalOnly;
         Surface input;
 
         Render(Session session, Settings settings) {
@@ -1446,9 +1456,16 @@ final class PlaybackHooks implements CodecObserver.Listener {
         @Override public Context context() { return session.app; }
         @Override public boolean canStream() {
             CodecBinding codec = session.engine.codec;
-            return canPresent() && session.foreground && session.playing && session.target.visible
-                    && !session.awaitingHost && codec != null && codec.started && codec.format.sdr()
+            if (!canPresent() || !session.foreground || !session.target.inForeground()
+                    || !session.playing || !session.target.visible || session.awaitingHost) return false;
+            boolean eligible = codec != null && codec.started && codec.format.sdr()
                     && codec == session.engine.codec && session.engine.remoteSdr;
+            if (!eligible && !reportedLocalOnly) {
+                reportedLocalOnly = true;
+                Diagnostics.info(session.name + " 远程暂留本机，等待运行中的解码器确认 SDR");
+            }
+            if (eligible) reportedLocalOnly = false;
+            return eligible;
         }
         @Override public Resolution.Size screen() { return session.target.screen; }
         @Override public Resolution.Size viewport() { return session.target.viewport; }
