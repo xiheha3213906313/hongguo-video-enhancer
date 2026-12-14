@@ -2,7 +2,7 @@
 
 from fractions import Fraction
 
-from wire import ProtocolError, parameter_sets
+from wire import Codec, Model, ProtocolError, parameter_sets
 
 
 MAX_PENDING = 8
@@ -19,7 +19,10 @@ class RtxVsr:
         self.device = torch.device("cuda", device)
         self.output_shape = (3, spec.input_height * 2, spec.input_width * 2)
         with torch.cuda.device(self.device), torch.inference_mode():
-            quality = nvvfx.QualityLevel[spec.model.name]
+            levels = getattr(nvvfx, "QualityLevel", None) or nvvfx.VideoSuperRes.QualityLevel
+            quality = levels[spec.model.name]
+            if int(quality) != spec.model.mode:
+                raise RuntimeError(f"Incompatible NVIDIA Video Effects quality for {spec.model.label}")
             self.effect = nvvfx.VideoSuperRes(quality=quality, device=device)
             try:
                 self.effect.output_width = self.output_shape[2]
@@ -68,7 +71,9 @@ class VideoPipeline:
         self.returned_config = None
         self.decoder = av.CodecContext.create(spec.codec.ffmpeg, "r")
         self.decoder.thread_count = 1
-        self.encoder = av.CodecContext.create(spec.codec.ffmpeg + "_nvenc", "w")
+        software = spec.model == Model.PASSTHROUGH
+        encoder_name = "libx264" if spec.codec == Codec.AVC else "libx265"
+        self.encoder = av.CodecContext.create(encoder_name if software else spec.codec.ffmpeg + "_nvenc", "w")
         self.encoder.width = spec.output_width
         self.encoder.height = spec.output_height
         self.encoder.pix_fmt = "yuv420p"
@@ -82,12 +87,18 @@ class VideoPipeline:
         self.encoder.color_trc = 1
         self.encoder.colorspace = 1
         self.encoder.color_range = 1
-        self.encoder.options = {
-            "gpu": str(device), "preset": "p2", "tune": "ull", "rc": "cbr",
-            "zerolatency": "1", "delay": "0", "rc-lookahead": "0",
-        }
+        if software:
+            options = {"preset": "ultrafast", "tune": "zerolatency"}
+            if spec.codec == Codec.HEVC:
+                options["x265-params"] = "pools=none:frame-threads=1:log-level=error"
+            self.encoder.options = options
+        else:
+            self.encoder.options = {
+                "gpu": str(device), "preset": "p2", "tune": "ull", "rc": "cbr",
+                "zerolatency": "1", "delay": "0", "rc-lookahead": "0",
+            }
         self.encoder.open()
-        self.effect = RtxVsr(spec, device)
+        self.effect = None if software else RtxVsr(spec, device)
 
     def configure(self, payload):
         if self.config is not None:
@@ -113,8 +124,11 @@ class VideoPipeline:
             yield from self._encode(decoded, metadata)
 
     def _encode(self, decoded, metadata):
-        rgb = decoded.to_ndarray(format="rgb24", src_colorspace="ITU709")
-        output = self.av.VideoFrame.from_ndarray(self.effect.apply(rgb), format="rgb24")
+        if self.effect is None:
+            output = decoded
+        else:
+            rgb = decoded.to_ndarray(format="rgb24", src_colorspace="ITU709")
+            output = self.av.VideoFrame.from_ndarray(self.effect.apply(rgb), format="rgb24")
         output = output.reformat(width=self.spec.output_width, height=self.spec.output_height,
                                  format="yuv420p", dst_colorspace="ITU709")
         output.pts = metadata.sequence
@@ -136,4 +150,6 @@ class VideoPipeline:
             yield new_config, source.result(video, packet.is_keyframe, self.spec.model)
 
     def close(self):
-        self.effect.close()
+        if self.effect is not None:
+            self.effect.close()
+            self.effect = None

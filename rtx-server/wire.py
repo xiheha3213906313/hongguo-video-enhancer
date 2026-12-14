@@ -46,16 +46,21 @@ class Codec(IntEnum):
 
 
 class Model(IntEnum):
+    PASSTHROUGH = 3
     MEDIUM = 5
     HIGH = 6
     ULTRA = 7
 
     @property
     def mode(self):
+        if self == Model.PASSTHROUGH:
+            return None
         return self.value - 3
 
     @property
     def label(self):
+        if self == Model.PASSTHROUGH:
+            return "Diagnostic passthrough (software)"
         return f"NVIDIA RTX VSR {self.name.title()} (Mode {self.mode})"
 
 
@@ -71,7 +76,7 @@ class StreamSpec:
     bitrate: int
 
     @classmethod
-    def parse(cls, payload):
+    def parse(cls, payload, *, diagnostic=False):
         if len(payload) != START.size:
             raise ProtocolError("Invalid START message")
         codec, model, *fields = START.unpack(payload)
@@ -83,6 +88,10 @@ class StreamSpec:
             model = Model(model)
         except ValueError:
             raise ProtocolError("Choose NVIDIA RTX VSR Medium, High or Ultra on the phone") from None
+        if diagnostic and model != Model.PASSTHROUGH:
+            raise ProtocolError("Diagnostic server: choose passthrough on the phone")
+        if not diagnostic and model == Model.PASSTHROUGH:
+            raise ProtocolError("Start the server with --diagnostic to use software passthrough")
         width, height, out_width, out_height, fps, bitrate = fields
         if (
             any(value < 2 or value > 4096 or value % 2 for value in fields[:4])
@@ -153,7 +162,13 @@ def parameter_sets(video, codec):
     units = ANNEX_B.split(video)
     if len(units) < 2 or units[0]:
         raise ProtocolError("Expected Annex B video")
-    params = {codec.nal_type(unit): unit for unit in units[1:] if unit}
+    params = {}
+    for unit in units[1:]:
+        if len(unit) <= (1 if codec == Codec.AVC else 2) or unit[0] & 0x80:
+            raise ProtocolError("Truncated or invalid video NAL unit")
+        kind = codec.nal_type(unit)
+        if kind in codec.parameter_types:
+            params[kind] = unit
     try:
         return b"".join(b"\x00\x00\x00\x01" + params[tag] for tag in codec.parameter_types)
     except KeyError:

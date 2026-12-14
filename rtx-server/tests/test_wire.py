@@ -14,6 +14,27 @@ class SocketBuffer(io.BytesIO):
 
 
 class WireTests(unittest.TestCase):
+    def test_passthrough_requires_explicit_diagnostic_mode(self):
+        direct = START.pack(2, 3, 540, 960, 1080, 1920, 30, 24_000_000)
+        tier = START.pack(1, 5, 540, 960, 1080, 1920, 30, 24_000_000)
+        with self.assertRaises(ProtocolError):
+            StreamSpec.parse(direct)
+        with self.assertRaises(ProtocolError):
+            StreamSpec.parse(tier, diagnostic=True)
+        spec = StreamSpec.parse(direct, diagnostic=True)
+        self.assertEqual(spec.model, Model.PASSTHROUGH)
+        self.assertIsNone(spec.model.mode)
+
+    def test_invalid_parameter_sets_and_frame_sequence(self):
+        for malformed in [b"\x00\x00\x01\x67a\x00\x00\x01\x68", b"\x00\x00\x01\xe7a\x00\x00\x01\x68b",
+                          b"\x00\x00\x01\x67a\x00\x00\x01\x67b"]:
+            with self.assertRaises(ProtocolError):
+                parameter_sets(malformed, Codec.AVC)
+        with self.assertRaises(ProtocolError):
+            Frame.upload(FRAME.pack(3, 0, 100, 1, 0) + b"data", 3)
+        with self.assertRaises(ProtocolError):
+            Frame.upload(FRAME.pack(1, 0, 100, 0, 0) + b"data", 0)
+
     def test_real_rtx_modes_keep_distinct_ids(self):
         for model, wire_id, nvidia_mode in [(Model.MEDIUM, 5, 2), (Model.HIGH, 6, 3), (Model.ULTRA, 7, 4)]:
             with self.subTest(model=model):

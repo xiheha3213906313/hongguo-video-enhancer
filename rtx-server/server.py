@@ -28,10 +28,11 @@ def stop(sock):
 
 
 class Server:
-    def __init__(self, context, secret, device):
+    def __init__(self, context, secret, device, *, diagnostic=False):
         self.context = context
         self.secret = secret
         self.device = device
+        self.diagnostic = diagnostic
         self.limit = threading.BoundedSemaphore(12)
         self.lock = threading.Lock()
         self.control = None
@@ -122,11 +123,12 @@ class Server:
         kind, payload = receive_packet(stream)
         if kind != Kind.START:
             raise ProtocolError("Expected a START message")
-        spec = StreamSpec.parse(payload)
+        spec = StreamSpec.parse(payload, diagnostic=self.diagnostic)
         pipeline = VideoPipeline(spec, self.device)
         try:
             send_packet(stream, Kind.READY)
-            LOG.info("%s · CUDA %d · %dx%d → %dx%d · %s", spec.model.label, self.device,
+            LOG.info("%s · %s · %dx%d → %dx%d · %s", spec.model.label,
+                     "CPU" if self.diagnostic else f"CUDA {self.device}",
                      spec.input_width, spec.input_height, spec.output_width, spec.output_height, spec.codec.name)
             sequence = 0
             delivered = 0
@@ -158,7 +160,9 @@ def main():
     parser.add_argument("--listen", default="127.0.0.1", help="Local IP to bind (default: loopback)")
     parser.add_argument("--port", default=45678, type=int)
     parser.add_argument("--gpu", default=0, type=int, help="CUDA device index")
-    parser.add_argument("--check", action="store_true", help="Load and warm all three RTX models")
+    parser.add_argument("--check", action="store_true", help="Validate the selected server mode and exit")
+    parser.add_argument("--diagnostic", action="store_true",
+                        help="Accept only passthrough and use software codecs, without CUDA or RTX inference")
     parser.add_argument("--cert", type=Path, help="Local TLS certificate in PEM format")
     parser.add_argument("--key", type=Path, help="Private key for the TLS certificate")
     parser.add_argument("--secret-file", type=Path, help="Text file with a 64-digit hex pairing secret")
@@ -168,11 +172,14 @@ def main():
         parser.error("Invalid port or CUDA device index")
     try:
         if args.check:
-            for model in Model:
-                spec = StreamSpec(Codec.HEVC, model, 540, 960, 1080, 1920, 30, 24_000_000)
+            checks = ([(codec, Model.PASSTHROUGH) for codec in Codec] if args.diagnostic else
+                      [(Codec.HEVC, model) for model in (Model.MEDIUM, Model.HIGH, Model.ULTRA)])
+            for codec, model in checks:
+                spec = StreamSpec(codec, model, 540, 960, 1080, 1920, 30, 24_000_000)
                 pipeline = VideoPipeline(spec, args.gpu)
                 pipeline.close()
-                LOG.info("%s initialized on CUDA %d", model.label, args.gpu)
+                LOG.info("%s · %s initialized on %s", model.label, codec.name,
+                         "CPU" if args.diagnostic else f"CUDA {args.gpu}")
             return
         if not (args.cert and args.key and args.secret_file):
             parser.error("--cert, --key and --secret-file are required to listen")
@@ -189,7 +196,7 @@ def main():
         with socket.create_server((args.listen, args.port), family=family, backlog=12) as listener:
             LOG.info("Listening on %s:%d · Certificate SHA-256 %s", args.listen, args.port,
                      hashlib.sha256(der).hexdigest())
-            Server(context, secret, args.gpu).serve(listener)
+            Server(context, secret, args.gpu, diagnostic=args.diagnostic).serve(listener)
     except KeyboardInterrupt:
         pass
     except (OSError, ValueError, RuntimeError, ImportError) as error:

@@ -22,9 +22,20 @@ python rtx-server/server.py --check
 
 `--check` 为三个档位分别初始化 HEVC NVENC 并运行预热。多卡机器使用 `--gpu INDEX` 选择 CUDA 设备。
 
+## 无显卡时排查传输问题
+
+在项目根目录执行下列命令。诊断模式只接收手机的「远程直通（诊断）」，经 CPU 解码、缩放和编码后返回。它不会调用 RTX 模型，也不能用于推断显卡性能。
+
+```sh
+python -m pip install av==17.0.1 'numpy>=1.26,<3'
+python rtx-server/server.py --diagnostic --check
+```
+
+首次按下文生成证书和密钥。将启动命令中的 `server.py` 改为 `server.py --diagnostic`。在手机端先「测试配对」，再保存设置并选直通。切回 RTX 时重启服务并去掉 `--diagnostic`，手机同时改选 Medium、High 或 Ultra。普通服务和诊断服务都会拒绝不匹配的请求，防止误把直通当成超分。
+
 ## 配对和播放
 
-用 OpenSSL 生成此服务器的独立证书和配对密钥。以下命令可在 Linux 终端或 Windows 的 Git Bash 中运行。
+第一次启动时用 OpenSSL 生成此服务器的独立证书和配对密钥。后续只执行启动命令，重复生成会覆盖已有配对。以下命令可在 Linux 终端或 Windows 的 Git Bash 中运行。
 
 ```sh
 umask 077
