@@ -1,6 +1,5 @@
 """Exercise the Android wire and TLS implementation against a real CPU-only server."""
 
-from fractions import Fraction
 import hashlib
 from pathlib import Path
 import shutil
@@ -11,6 +10,7 @@ import tempfile
 import threading
 import unittest
 
+from selftest import LEVELS, samples
 from server import Server
 from wire import Codec, FRAME, Kind, Model, parameter_sets, receive_packet, send_packet
 
@@ -32,26 +32,12 @@ class PacketFile:
 
 
 def write_samples(directory, codec):
-    encoder = av.CodecContext.create("libx264" if codec == Codec.AVC else "libx265", "w")
-    encoder.width, encoder.height = 96, 160
-    encoder.pix_fmt = "yuv420p"
-    encoder.framerate, encoder.time_base = Fraction(30), Fraction(1, 30)
-    options = {"preset": "ultrafast", "tune": "zerolatency"}
-    if codec == Codec.HEVC:
-        options["x265-params"] = "pools=none:frame-threads=1:log-level=error"
-    encoder.options = options
-    encoder.open()
     with (directory / "input.bin").open("wb") as raw:
         stream = PacketFile(raw)
-        for index in range(4):
-            image = av.VideoFrame(96, 160, "yuv420p")
-            for plane, level in zip(image.planes, (40 + 50 * index, 128, 128)):
-                plane.update(bytes([level]) * plane.buffer_size)
-            image.pts = index
-            packet, = encoder.encode(image)
-            if not index:
-                send_packet(stream, Kind.CONFIG, parameter_sets(bytes(packet), codec))
-            send_packet(stream, Kind.FRAME, bytes([packet.is_keyframe]) + bytes(packet))
+        for frame in samples(codec, 96, 160, 30):
+            if frame.sequence == 1:
+                send_packet(stream, Kind.CONFIG, parameter_sets(frame.video, codec))
+            send_packet(stream, Kind.FRAME, bytes([frame.key]) + frame.video)
 
 
 @unittest.skipUnless(av and all(shutil.which(tool) for tool in ("openssl", "java", "javac")),
@@ -121,17 +107,18 @@ class AndroidLoopbackTests(unittest.TestCase):
 
     def check_video(self, codec):
         decoder = av.CodecContext.create(codec.ffmpeg, "r")
+        decoder.thread_count = 1
         with (self.directory / "output.bin").open("rb") as raw:
             source = PacketFile(raw)
             kind, config = receive_packet(source)
             self.assertEqual(kind, Kind.CONFIG)
             self.assertEqual(parameter_sets(config, codec), config)
-            for index in range(4):
+            for index, level in enumerate(LEVELS):
                 kind, payload = receive_packet(source)
                 self.assertEqual(kind, Kind.FRAME)
                 seq, pts, _, _, model = FRAME.unpack_from(payload)
                 self.assertEqual((seq, pts, model), (index + 1, index * 33_333, Model.PASSTHROUGH))
-                frame, = decoder.decode(av.Packet(payload[FRAME.size:]))
+                frame, = decoder.decode(av.Packet((config if not index else b"") + payload[FRAME.size:]))
                 self.assertEqual((frame.width, frame.height), (192, 320))
-                self.assertAlmostEqual(frame.to_ndarray(format="yuv420p")[:320].mean(), 40 + 50 * index, delta=3)
+                self.assertAlmostEqual(frame.to_ndarray(format="yuv420p")[:320].mean(), level, delta=3)
             self.assertEqual(raw.read(1), b"")

@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from pipeline import VideoPipeline
+from selftest import LEVELS, check_stream
 from wire import Codec, FRAME, Frame, Model, StreamSpec, parameter_sets
 
 try:
@@ -35,6 +36,17 @@ class SoftwareEncoder:
 
 @unittest.skipIf(av is None, "PyAV wheel is needed for codec integration tests")
 class PipelineTests(unittest.TestCase):
+    def test_diagnostic_returns_real_pictures_without_gpu_dependencies(self):
+        for codec in Codec:
+            with self.subTest(codec=codec):
+                spec = StreamSpec(codec, Model.PASSTHROUGH, 96, 160, 192, 320, 30, 2_000_000)
+                with patch("pipeline.RtxVsr") as gpu:
+                    levels = check_stream(spec, device=0)
+                    gpu.assert_not_called()
+                self.assertEqual(len(levels), len(LEVELS))
+                for actual, expected in zip(levels, LEVELS):
+                    self.assertAlmostEqual(actual, expected, delta=4)
+
     def exercise(self, codec, model):
         input_width, input_height = 80, 64
         source_codec = SoftwareEncoder(codec)

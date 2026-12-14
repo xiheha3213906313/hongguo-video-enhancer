@@ -17,6 +17,7 @@ from wire import receive_exact, receive_packet, send_packet
 
 
 LOG = logging.getLogger("hongguo.rtx")
+TICKET_LIFETIME = 10
 
 
 def stop(sock):
@@ -38,6 +39,7 @@ class Server:
         self.control = None
         self.media = None
         self.ticket = None
+        self.expires = 0.0
 
     def serve(self, listener):
         while True:
@@ -76,9 +78,9 @@ class Server:
                 raise ProtocolError("Another phone is currently connected")
             self.control = stream
             self.ticket = ticket
+            self.expires = time.monotonic() + TICKET_LIFETIME
         try:
             stream.sendall(ticket)
-            start = time.monotonic()
             while True:
                 try:
                     if not stream.recv(1):
@@ -86,12 +88,13 @@ class Server:
                     raise ProtocolError("Unexpected data on the control channel")
                 except TimeoutError:
                     with self.lock:
-                        if self.media is None and time.monotonic() - start >= 10:
+                        if self.media is None and time.monotonic() >= self.expires:
                             break
         finally:
             with self.lock:
                 self.control = None
                 self.ticket = None
+                self.expires = 0.0
                 media = self.media
             stop(media)
 
@@ -99,7 +102,7 @@ class Server:
         ticket = receive_exact(stream, 16)
         with self.lock:
             if (self.control is None or self.media is not None or self.ticket is None
-                    or not hmac.compare_digest(ticket, self.ticket)):
+                    or time.monotonic() >= self.expires or not hmac.compare_digest(ticket, self.ticket)):
                 raise ProtocolError("Invalid or expired stream ticket")
             self.ticket = None
             self.media = stream
@@ -172,14 +175,17 @@ def main():
         parser.error("Invalid port or CUDA device index")
     try:
         if args.check:
+            from selftest import check_stream
             checks = ([(codec, Model.PASSTHROUGH) for codec in Codec] if args.diagnostic else
                       [(Codec.HEVC, model) for model in (Model.MEDIUM, Model.HIGH, Model.ULTRA)])
             for codec, model in checks:
                 spec = StreamSpec(codec, model, 540, 960, 1080, 1920, 30, 24_000_000)
-                pipeline = VideoPipeline(spec, args.gpu)
-                pipeline.close()
-                LOG.info("%s · %s initialized on %s", model.label, codec.name,
-                         "CPU" if args.diagnostic else f"CUDA {args.gpu}")
+                device = "CPU" if args.diagnostic else f"CUDA {args.gpu}"
+                LOG.info("Checking %s · %s on %s", model.label, codec.name, device)
+                levels = check_stream(spec, args.gpu)
+                LOG.info("Verified %d decoded frames · %dx%d → %dx%d · luma %s", len(levels),
+                         spec.input_width, spec.input_height, spec.output_width, spec.output_height,
+                         [round(level, 1) for level in levels])
             return
         if not (args.cert and args.key and args.secret_file):
             parser.error("--cert, --key and --secret-file are required to listen")

@@ -1,4 +1,5 @@
 from contextlib import ExitStack
+import io
 from pathlib import Path
 import shutil
 import socket
@@ -10,7 +11,40 @@ import unittest
 from unittest.mock import patch
 
 from server import Server
-from wire import CONTROL, FRAME, Kind, MAGIC, MEDIA, Model, START, receive_exact, receive_packet, send_packet
+from wire import CONTROL, FRAME, Kind, MAGIC, MEDIA, Model, ProtocolError, START, receive_exact, receive_packet
+from wire import send_packet
+
+
+class TicketReader(io.BytesIO):
+    def recv_into(self, target):
+        return self.readinto(target)
+
+
+class TicketTests(unittest.TestCase):
+    def test_media_cannot_claim_a_ticket_after_its_deadline_between_control_reads(self):
+        server = Server(None, bytes(32), device=0)
+        server.control = object()
+        server.ticket = bytes(range(16))
+        server.expires = 20.0
+        with patch("server.time.monotonic", return_value=20.0), patch.object(server, "_run_stream") as process:
+            with self.assertRaises(ProtocolError):
+                server._media(TicketReader(server.ticket))
+            process.assert_not_called()
+        self.assertIsNone(server.media)
+
+    def test_wrong_or_used_ticket_cannot_replace_active_owner(self):
+        server = Server(None, bytes(32), device=0)
+        server.control = object()
+        server.ticket = bytes(range(16))
+        server.expires = 20.0
+        with patch("server.time.monotonic", return_value=10.0), patch.object(server, "_run_stream") as process:
+            with self.assertRaises(ProtocolError):
+                server._media(TicketReader(bytes(16)))
+            server.ticket = None
+            with self.assertRaises(ProtocolError):
+                server._media(TicketReader(bytes(range(16))))
+            process.assert_not_called()
+        self.assertIsNone(server.media)
 
 
 @unittest.skipUnless(shutil.which("openssl"), "OpenSSL is needed for the TLS fixture")

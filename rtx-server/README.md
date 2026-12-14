@@ -20,7 +20,7 @@ python -m pip install --extra-index-url https://pypi.nvidia.com -r rtx-server/re
 python rtx-server/server.py --check
 ```
 
-`--check` 为三个档位分别初始化 HEVC NVENC 并运行预热。多卡机器使用 `--gpu INDEX` 选择 CUDA 设备。
+`--check` 为三个档位分别启动 HEVC NVENC 和显卡推理，依次输入 4 帧不同亮度的 540×960 测试画面。自检解码返回视频，核对 1080×1920 尺寸、模型编号、帧序、时钟和亮度变化。多卡机器使用 `--gpu INDEX` 选择 CUDA 设备。
 
 ## 无显卡时排查传输问题
 
@@ -30,6 +30,8 @@ python rtx-server/server.py --check
 python -m pip install av==17.0.1 'numpy>=1.26,<3'
 python rtx-server/server.py --diagnostic --check
 ```
+
+自检对 AVC 和 HEVC 各跑一轮。每轮应输出 `Verified 4 decoded frames`，亮度接近 40、90、140、190。自检无需配对或开放端口。
 
 首次按下文生成证书和密钥。将启动命令中的 `server.py` 改为 `server.py --diagnostic`。在手机端先「测试配对」，再保存设置并选直通。切回 RTX 时重启服务并去掉 `--diagnostic`，手机同时改选 Medium、High 或 Ultra。普通服务和诊断服务都会拒绝不匹配的请求，防止误把直通当成超分。
 
