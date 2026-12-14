@@ -6,10 +6,10 @@ import android.net.Uri;
 
 record Settings(UpscaleModel model, int input, int output, boolean detailed, int fsrcnnFallback,
         RemoteOptions remote) {
-    record RemoteOptions(int profile, int upload, int download, long revision) {}
+    record RemoteOptions(int profile, int upload, int download, long revision, boolean paired) {}
 
     Settings(UpscaleModel model, int input, int output, boolean detailed, int fsrcnnFallback) {
-        this(model, input, output, detailed, fsrcnnFallback, new RemoteOptions(540, 0, 0, 0));
+        this(model, input, output, detailed, fsrcnnFallback, new RemoteOptions(540, 0, 0, 0, false));
     }
     static final String TARGET = "com.phoenix.read";
     static final String PREFS = "video";

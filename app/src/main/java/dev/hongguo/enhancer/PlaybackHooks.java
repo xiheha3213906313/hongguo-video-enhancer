@@ -835,8 +835,10 @@ final class PlaybackHooks implements CodecObserver.Listener {
                         values.getInt(2), values.getInt(3) != 0,
                         fallbackColumn < 0 ? Settings.FALLBACK_FSR : values.getInt(fallbackColumn));
                 int profile = values.getColumnIndex("remoteProfile");
+                int paired = values.getColumnIndex("remotePaired");
                 return profile < 0 ? local : local.withRemote(new Settings.RemoteOptions(values.getInt(profile),
-                        values.getInt(profile + 1), values.getInt(profile + 2), values.getLong(profile + 3)));
+                        values.getInt(profile + 1), values.getInt(profile + 2), values.getLong(profile + 3),
+                        paired >= 0 && values.getInt(paired) != 0));
             }
         } catch (RuntimeException unavailable) {
             Log.d(TAG, "Preferences provider unavailable; trying LSPosed shared preferences");
@@ -933,6 +935,15 @@ final class PlaybackHooks implements CodecObserver.Listener {
         if (binding == null) return;
         binding.started = true;
         adoptCodec(codec, binding);
+    }
+
+    @Override public Surface changingSurface(MediaCodec codec, Surface surface) {
+        if (Boolean.TRUE.equals(restoring.get())) return surface;
+        CodecBinding binding = codecs.get(codec);
+        if (binding != null && binding.format.restricted() && decoderInputs.containsKey(surface)) {
+            return configuring(surface, binding.format);
+        }
+        return surface;
     }
 
     @Override public void outputSurface(MediaCodec codec, Surface surface) {

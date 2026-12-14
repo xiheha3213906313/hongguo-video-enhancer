@@ -417,7 +417,7 @@ final class EglRenderer {
             VideoAlgorithm executed;
             List<Resolution.Size> stages;
             RemoteRender.Decision returned = RemoteRender.Decision.LOCAL;
-            if (renderingModel.isRemote() && !sourceEstimated && output.canStream()) {
+            if (renderingModel.isRemote() && settings.remote().paired() && !sourceEstimated && output.canStream()) {
                 if (remote == null) remote = new RemoteRender(output.context(), handler, this::redrawForRemote);
                 returned = remote.draw(settings, source, actualWindow, output.nominalFrameInterval(),
                         display, eglConfig, context, window, pipeline, oes, matrix, began, timestamp / 1000, freshFrame);
@@ -698,7 +698,8 @@ final class EglRenderer {
                 + " screen=" + screenUsed + " output=" + plan.output() + " window=" + reportedWindow
                 + " stages=" + reportedStages + " selectedModel=" + settings.model().label
                 + " renderingModel=" + renderingModel.label + " algorithm=" + algorithm
-                + " fallback=" + fallback + " modelProblems=" + modelProblems);
+                + " fallback=" + fallback + " modelProblems=" + modelProblems
+                + (settings.model().isRemote() && !settings.remote().paired() ? " 未配对，继续本机处理" : ""));
     }
 
     private void fail(String reason, Throwable failure) {

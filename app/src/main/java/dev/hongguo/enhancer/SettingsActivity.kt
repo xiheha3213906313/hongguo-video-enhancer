@@ -109,6 +109,7 @@ class SettingsActivity : ComponentActivity() {
     private var customInvalid by mutableStateOf(false)
     private var focusCustom by mutableStateOf(false)
     private var activeAlgorithm by mutableStateOf<String?>(null)
+    private var paired by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -134,6 +135,7 @@ class SettingsActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        paired = RemotePreferences.read(this).paired()
         ui.post(refreshActive)
     }
 
@@ -182,7 +184,9 @@ class SettingsActivity : ComponentActivity() {
                         val outputIndex = OUTPUTS.indexOf(settings.output())
                         val statusIndex = if (settings.detailed()) 1 else 0
                         val fallback = settings.fsrcnnFallback()
-                        val algorithm = activeAlgorithm
+                        val algorithm = if (model.isRemote() && !paired && !BuildConfig.PROBE_ONLY) {
+                            "尚未配对，当前使用手机处理。请打开「超分服务器」完成配对"
+                        } else activeAlgorithm
                         OptionRow(
                             title = "超分模型",
                             value = model.label,
@@ -346,11 +350,13 @@ class SettingsActivity : ComponentActivity() {
                     })
                     TextButton(text = "撤销配对", onClick = {
                         RemotePreferences("", RemotePreferences.PORT, "", "", 540, 0, 0).save(this@SettingsActivity)
+                        paired = false
                         show.value = false
                     })
                     TextButton(text = "保存", onClick = {
                         val preferences = enteredPreferences() ?: return@TextButton
                         preferences.save(this@SettingsActivity)
+                        paired = true
                         show.value = false
                     })
                 }
