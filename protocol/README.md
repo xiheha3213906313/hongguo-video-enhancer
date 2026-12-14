@@ -21,7 +21,7 @@ Each message has a four-byte size including its one-byte message type. FRAME is 
 | READY | 4 | Empty |
 | ERROR | 5 | Short UTF-8 diagnostic |
 
-Codec IDs are 1 for AVC and 2 for HEVC. Widths and heights must be even, with 10–30 fps and a return bitrate of 1–64 Mbps. The phone caps the upload at a 2048-pixel long edge and the return stream at 4096 pixels. Send each CONFIG once, after START and before the first video access unit for that direction. The client will accept return CONFIG only after READY.
+Codec IDs are 1 for AVC and 2 for HEVC. Widths and heights must be even, with 10–30 fps and a return bitrate of 1–64 Mbps. The upload has a 2048-pixel long-edge limit and a 1920 × 1080 pixel budget. The return stream has a 4096-pixel long-edge limit and a 3840 × 2160 pixel budget. Send each CONFIG once, after START and before the first video access unit for that direction. The client will accept return CONFIG only after READY.
 
 | Model ID | Processing path |
 | --- | --- |
@@ -36,3 +36,9 @@ Codec IDs are 1 for AVC and 2 for HEVC. Widths and heights must be even, with 10
 Uploaded frames use model 0. When the phone requests a specific model, the returned model ID must match. Automatic selection can report the actual model used.
 
 Only the phone interprets capture time for latency and discard decisions. The source PTS is passed through and its clock domain depends on the original playback route. Overflow or a format reset reconnects with fresh codec parameters and keyframes. Apply overload shedding to decoded images before inference. Preserve compressed reference frames until a new keyframe resets the stream.
+
+## Local verification
+
+Run `python3 tools/verify.py server` in the repository root with JDK 17, OpenSSL, PyAV 17.0.1 and NumPy. This compiles the same Java TLS, wire, stream sizing and frame tracking code used by Android. It checks certificate and secret rejection, then connects to a loopback Python diagnostic server using short-lived test credentials. Four synthetic frames per codec are returned and decoded. The test checks metadata, picture dimensions and luma. No GPU or personal pairing credentials are used.
+
+Run `python3 tools/verify.py wire` for Swift wire-format tests. Neither check measures phone codec latency or GPU model quality. Use a real device to verify the 100 ms age limit, visibly changing frames and immediate local fallback on disconnect.

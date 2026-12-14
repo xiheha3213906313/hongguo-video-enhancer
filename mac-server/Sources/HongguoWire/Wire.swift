@@ -61,7 +61,8 @@ public enum Wire {
             bitrate = Int(bytes.u32(28))
             guard [inputWidth, inputHeight, outputWidth, outputHeight].allSatisfy({
                 (2...4096).contains($0) && $0.isMultiple(of: 2)
-            }), inputWidth * inputHeight <= 3840 * 2160, outputWidth * outputHeight <= 3840 * 2160,
+            }), max(inputWidth, inputHeight) <= 2048, inputWidth * inputHeight <= 1920 * 1080,
+            outputWidth * outputHeight <= 3840 * 2160,
             (10...30).contains(fps), (1_000_000...64_000_000).contains(bitrate) else {
                 throw Failure("Stream dimensions, rate or bitrate are out of range")
             }

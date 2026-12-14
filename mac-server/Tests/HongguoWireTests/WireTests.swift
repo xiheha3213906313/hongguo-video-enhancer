@@ -59,6 +59,13 @@ final class WireTests: XCTestCase {
         XCTAssertEqual(try Wire.Start(payload(540, fps: 30)).codec, .hevc)
         XCTAssertThrowsError(try Wire.Start(payload(541, fps: 30)))
         XCTAssertThrowsError(try Wire.Start(payload(540, fps: 60)))
+        XCTAssertEqual(try Wire.Start(payload(2048, fps: 30)).inputWidth, 2048)
+        XCTAssertThrowsError(try Wire.Start(payload(2050, fps: 30)))
+        var tooManyPixels = Data()
+        for value in [UInt32(2), 1, 1440, 1920, 1080, 1920, 30, 24_000_000] {
+            tooManyPixels.appendBigEndian(value)
+        }
+        XCTAssertThrowsError(try Wire.Start(tooManyPixels))
     }
 
     func testStandardRtxSelectionsAreSharedWithTheRtxServer() throws {

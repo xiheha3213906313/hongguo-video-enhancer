@@ -89,6 +89,7 @@ final class Transport {
     private let lock = NSLock()
     private let clients = DispatchSemaphore(value: 12)
     private var ticket: Data?
+    private var ticketDeadline = DispatchTime.now()
     private var control: Socket?
     private var media: Socket?
 
@@ -162,8 +163,10 @@ final class Transport {
             SecRandomCopyBytes(kSecRandomDefault, bytes.count, bytes.baseAddress!)
         }
         guard status == errSecSuccess else { throw Wire.Failure("Could not generate stream ticket") }
+        let deadline = DispatchTime.now() + 10
         let accepted = lock.withLock {
             guard control == nil, media == nil else { return false }
+            ticketDeadline = deadline
             control = socket
             ticket = random
             return true
@@ -181,7 +184,7 @@ final class Transport {
         try socket.send(random)
         // A paired client must claim its one-use ticket promptly. A stalled
         // control connection must not monopolize the single playback slot.
-        DispatchQueue.global().asyncAfter(deadline: .now() + 10) { [weak self, weak socket] in
+        DispatchQueue.global().asyncAfter(deadline: deadline) { [weak self, weak socket] in
             guard let self, let socket else { return }
             let expired = self.lock.withLock {
                 guard self.control === socket, self.ticket != nil else { return false }
@@ -197,7 +200,8 @@ final class Transport {
     private func acceptMedia(_ socket: Socket) throws {
         let provided = try socket.read(16)
         let accepted = lock.withLock {
-            guard control != nil, media == nil, ticket == provided else { return false }
+            guard control != nil, media == nil, ticket == provided,
+                  DispatchTime.now() < ticketDeadline else { return false }
             ticket = nil
             media = socket
             return true
