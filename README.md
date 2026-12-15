@@ -141,13 +141,14 @@ adb install -r app/build/outputs/apk/compact/app-compact.apk
 
 | 命令 | 依赖与检查内容 |
 | --- | --- |
-| `python3 tools/verify.py android` | 上述 Android 构建环境。运行单元测试、Lint，构建三个 APK 和设备测试包，检查入口、资源、架构、JNI 及对齐 |
+| `python3 tools/verify.py android` | 上述 Android 构建环境。运行单元测试、Lint，构建三个 APK 和设备测试包，检查入口、资源、架构、JNI、对齐及签名一致性 |
 | `python3 tools/verify.py device` | 已连接的 Android 设备或模拟器，需支持 OpenGL ES 3.0。启动设置页，验证本机合成图、H.264 解码器切换到 FSR 1、首帧超时后恢复原画。无需安装红果。会安装测试 APK，建议用测试设备 |
 | `python3 tools/verify.py server` | JDK 17、OpenSSL、PyAV 和 NumPy。运行 CPU 自检及 Java 客户端与 Python 服务端的 TLS 回环，覆盖 AVC、HEVC、错误证书与错误密钥 |
+| `python3 tools/verify.py device-server` | 同时具备上述设备与服务端环境，`adb` 在 PATH，连接一台测试设备。安装 Debug 和设备测试 APK，用临时证书及 ADB 反向转发，把合成 AVC 帧发到本机 Python 服务，使用 Android MediaCodec 解码回传视频，验证 FSR 1 和原画恢复。保留 Debug 安装，结束后移除本次转发，不修改配对设置 |
 | `python3 tools/verify.py wire` | Swift 6.2 以上可在 Linux 测协议。macOS 同时解析 MLX 依赖，需要 Swift 6.3 以上 |
 | `python3 tools/verify.py mac` | Apple 芯片 Mac 和上述 Xcode 工具链。构建并检查应用签名 |
 
-设备测试无法代替红果真机验收。请按[诊断与验收](#诊断与验收)核实实际播放、回退和切集。
+`device-server` 会先接收全部测试帧再播放，适合速度较慢的模拟器。它不检查硬件编码器和 100 ms 回显时限。设备测试无法代替红果真机验收。请按[诊断与验收](#诊断与验收)核实实际播放、回退和切集。
 
 ## 模型与许可
 

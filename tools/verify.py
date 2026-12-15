@@ -3,6 +3,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import shutil
 import struct
 import subprocess
@@ -15,9 +16,9 @@ WRAPPER = ROOT / ("gradlew.bat" if os.name == "nt" else "gradlew")
 ABIS = {"arm64-v8a": 183, "armeabi-v7a": 40, "x86_64": 62}
 
 
-def run(*command, cwd=ROOT):
+def run(*command, cwd=ROOT, timeout=None):
     print("+", *command, flush=True)
-    subprocess.run(command, cwd=cwd, check=True)
+    subprocess.run(command, cwd=cwd, check=True, timeout=timeout)
 
 
 def require(condition, message):
@@ -69,12 +70,47 @@ def check_apk(path):
             check_native(apk, raw, abi, machine)
 
 
+def build_tool(name):
+    home = os.getenv("ANDROID_HOME") or os.getenv("ANDROID_SDK_ROOT")
+    properties = ROOT / "local.properties"
+    if not home and properties.is_file():
+        for line in properties.read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "sdk.dir":
+                home = re.sub(r"\\([\\: ])", r"\1", value.strip())
+                break
+    if home:
+        suffix = (".bat" if name == "apksigner" else ".exe") if os.name == "nt" else ""
+        location = Path(home) / "build-tools/35.0.0" / (name + suffix)
+        if location.is_file():
+            return location
+    tool = shutil.which(name)
+    require(tool, f"Set ANDROID_HOME or add Build Tools 35.0.0 to PATH to find {name}")
+    return tool
+
+
+def check_signatures(paths):
+    signer, align = build_tool("apksigner"), build_tool("zipalign")
+    certs = set()
+    for path in paths:
+        run(align, "-c", "-P", "16", "4", path)
+        result = subprocess.run([signer, "verify", "--print-certs", path], check=True,
+                                stdout=subprocess.PIPE, encoding="utf-8", errors="replace")
+        fingerprints = re.findall(r"certificate SHA-256 digest: ([0-9a-fA-F]{64})", result.stdout)
+        require(len(fingerprints) == 1, f"Expected one signing certificate in {path}")
+        certs.update(fingerprints)
+    require(len(certs) == 1, "APK variants must share the same signing key to allow updates")
+    print("Verified signing certificate SHA-256", certs.pop(), flush=True)
+
+
 def verify_android():
     run(WRAPPER, ":app:testDebugUnitTest", ":app:lintDebug", ":app:assembleCompact",
         ":app:assembleDebug", ":app:assembleDiagnostic", ":app:assembleDebugAndroidTest")
-    for variant in ("compact", "debug", "diagnostic"):
-        path = ROOT / "app/build/outputs/apk" / variant / f"app-{variant}.apk"
+    apks = ROOT / "app/build/outputs/apk"
+    paths = [apks / variant / f"app-{variant}.apk" for variant in ("compact", "debug", "diagnostic")]
+    for path in paths:
         check_apk(path)
+    check_signatures([*paths, apks / "androidTest/debug/app-debug-androidTest.apk"])
 
 
 def verify_server():
@@ -86,6 +122,19 @@ def verify_server():
     run(sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v", cwd=server)
 
 
+def verify_device_server():
+    server = ROOT / "rtx-server"
+    for command in ("openssl", "adb"):
+        require(shutil.which(command), f"{command} is required for the Android loopback test")
+    run(sys.executable, "-c", "import av, numpy", cwd=server)
+    run("adb", "get-state", timeout=30)
+    run(WRAPPER, ":app:assembleDebug", ":app:assembleDebugAndroidTest")
+    apks = ROOT / "app/build/outputs/apk"
+    for apk in ("debug/app-debug.apk", "androidTest/debug/app-debug-androidTest.apk"):
+        run("adb", "install", "-r", "-t", "--no-streaming", apks / apk, timeout=240)
+    run(sys.executable, "loopback.py", cwd=server)
+
+
 def main():
     checks = {
         "android": verify_android,
@@ -93,6 +142,7 @@ def main():
         "wire": lambda: run("swift", "test", "--package-path", "mac-server"),
         "mac": lambda: run(ROOT / "mac-server/build-app.sh"),
         "device": lambda: run(WRAPPER, ":app:connectedDebugAndroidTest"),
+        "device-server": verify_device_server,
     }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("checks", nargs="+", choices=list(checks))
@@ -104,5 +154,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         sys.exit(f"Verification failed: {error}")

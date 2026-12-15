@@ -10,6 +10,7 @@ import android.opengl.EGLDisplay;
 import android.opengl.EGLSurface;
 import android.opengl.EGLExt;
 import android.opengl.GLES30;
+import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -17,11 +18,17 @@ import android.view.Surface;
 
 import androidx.test.core.app.ApplicationProvider;
 import androidx.test.ext.junit.runners.AndroidJUnit4;
+import androidx.test.platform.app.InstrumentationRegistry;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
 
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -42,26 +49,74 @@ public final class DecoderSurfaceTest implements EglRenderer.Output {
             "AAAAAUGaQCaicUAAQVMT4nxPifE+fz+fz+fz+fz+fz+fz+fz+fz+fz+fz+fz+fz+AAAAAUEPmkAmonFAAEFTE+J8T4nxPn8/n8/n8/n8/n8/n8/n8/n8/n8/n8/n8/n8/g==",
     };
     private static final Resolution.Size VIDEO = new Resolution.Size(96, 160);
-    private static final Resolution.Size WINDOW = new Resolution.Size(192, 320);
+    private Resolution.Size source = VIDEO;
+    private Resolution.Size window;
     private final LinkedBlockingQueue<Boolean> displayed = new LinkedBlockingQueue<>();
     private final LinkedBlockingQueue<VideoAlgorithm> submitted = new LinkedBlockingQueue<>();
     private final CompletableFuture<String> failure = new CompletableFuture<>();
 
     @Test public void decoderCanSwitchToFsrAndResumeOriginalAfterTimeout() throws Exception {
+        byte[] config = Base64.getDecoder().decode(CONFIG);
+        byte[][] pictures = new byte[FRAMES.length][];
+        for (int i = 0; i < FRAMES.length; i++) pictures[i] = Base64.getDecoder().decode(FRAMES[i]);
+        Bundle args = InstrumentationRegistry.getArguments();
+        if (args.containsKey("testPort")) config = roundTrip(args, config, pictures);
+        window = new Resolution.Size(source.width() * 2, source.height() * 2);
         // Act as a real TextureView consumer. An unconsumed buffer can be silently
         // replaced without a second frame-available callback.
         try (Display display = new Display(); GlPipeline reader = new GlPipeline(context().getPackageCodePath())) {
-            play(display, reader);
+            play(display, reader, config, pictures);
         }
     }
 
-    private void play(Display display, GlPipeline reader) throws Exception {
-        MediaFormat format = MediaFormat.createVideoFormat("video/avc", VIDEO.width(), VIDEO.height());
-        byte[][] csd = RemoteWire.codecData(Base64.getDecoder().decode(CONFIG), RemoteWire.AVC);
+    // Optional adb reverse fixture. It never reads or updates the user's pairing preferences.
+    // Buffer all three diagnostic pictures first so slow emulators can verify correctness
+    // independently of the real-time 100 ms limit used by RemoteSession.
+    private byte[] roundTrip(Bundle args, byte[] config, byte[][] pictures) throws Exception {
+        RemoteSpec spec = RemoteSpec.plan(VIDEO, new Resolution.Size(192, 320), nominalFrameInterval(),
+                RemoteWire.PASSTHROUGH, 360, 1, 2);
+        try (RemoteTls tls = new RemoteTls("127.0.0.1", Integer.parseInt(args.getString("testPort")),
+                args.getString("testPin"), args.getString("testSecret"))) {
+            var socket = tls.open();
+            socket.setSoTimeout(10_000);
+            var in = new DataInputStream(socket.getInputStream());
+            var out = new DataOutputStream(socket.getOutputStream());
+            RemoteWire.write(out, RemoteWire.START, spec.start(RemoteWire.AVC));
+            assertEquals(0, expect(in, RemoteWire.READY).length);
+            RemoteWire.write(out, RemoteWire.CONFIG, config);
+            RemoteFrames frames = new RemoteFrames();
+            long base = System.nanoTime() - 1_000_000_000L;
+            for (int i = 0; i < pictures.length; i++) {
+                long capture = base + i * nominalFrameInterval();
+                assertTrue(frames.submit(capture, i * 33_333L, spec.fps()));
+                var frame = frames.encoded(capture / 1000, i == 0);
+                RemoteWire.write(out, RemoteWire.FRAME, frame.withVideo(pictures[i]));
+                if (i == 0) config = expect(in, RemoteWire.CONFIG);
+                byte[] response = expect(in, RemoteWire.FRAME);
+                var returned = frames.receive(response, spec.model(), System.nanoTime());
+                assertEquals(i + 1, returned.sequence());
+                assertEquals(VideoAlgorithm.REMOTE_PASSTHROUGH, returned.algorithm());
+                pictures[i] = Arrays.copyOfRange(response, RemoteWire.META_SIZE, response.length);
+            }
+            source = spec.output();
+            return config;
+        }
+    }
+
+    private static byte[] expect(DataInputStream in, int type) throws IOException {
+        var packet = RemoteWire.read(in);
+        if (packet.type() == RemoteWire.ERROR) throw new IOException(new String(packet.payload(), StandardCharsets.UTF_8));
+        assertEquals(type, packet.type());
+        return packet.payload();
+    }
+
+    private void play(Display display, GlPipeline reader, byte[] config, byte[][] pictures) throws Exception {
+        MediaFormat format = MediaFormat.createVideoFormat("video/avc", source.width(), source.height());
+        byte[][] csd = RemoteWire.codecData(config, RemoteWire.AVC);
         format.setByteBuffer("csd-0", ByteBuffer.wrap(csd[0]));
         format.setByteBuffer("csd-1", ByteBuffer.wrap(csd[1]));
         SurfaceTexture sink = new SurfaceTexture(display.texture);
-        sink.setDefaultBufferSize(WINDOW.width(), WINDOW.height());
+        sink.setDefaultBufferSize(window.width(), window.height());
         sink.setOnFrameAvailableListener(ignored -> displayed.add(true), new Handler(Looper.getMainLooper()));
         Surface original = new Surface(sink);
         EglRenderer renderer = new EglRenderer(original, Settings.DEFAULT, this,
@@ -77,12 +132,12 @@ public final class DecoderSurfaceTest implements EglRenderer.Output {
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             int queued = 0, shown = 0, previous = -1;
             long deadline = SystemClock.elapsedRealtime() + 30_000;
-            while (shown < FRAMES.length && SystemClock.elapsedRealtime() < deadline) {
-                if (queued <= FRAMES.length) {
+            while (shown < pictures.length && SystemClock.elapsedRealtime() < deadline) {
+                if (queued <= pictures.length) {
                     int index = decoder.dequeueInputBuffer(10_000);
                     if (index >= 0) {
-                        boolean eos = queued == FRAMES.length;
-                        byte[] data = eos ? new byte[0] : Base64.getDecoder().decode(FRAMES[queued]);
+                        boolean eos = queued == pictures.length;
+                        byte[] data = eos ? new byte[0] : pictures[queued];
                         decoder.getInputBuffer(index).put(data);
                         decoder.queueInputBuffer(index, 0, data.length, queued++ * 33_333L,
                                 eos ? MediaCodec.BUFFER_FLAG_END_OF_STREAM : 0);
@@ -90,7 +145,7 @@ public final class DecoderSurfaceTest implements EglRenderer.Output {
                 }
                 int index = decoder.dequeueOutputBuffer(info, 20_000);
                 if (index == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    assertEquals(VIDEO, CodecMetadata.read(decoder.getOutputFormat(), false).size());
+                    assertEquals(source, CodecMetadata.read(decoder.getOutputFormat(), false).size());
                 }
                 if (index < 0) continue;
                 assertEquals(shown * 33_333L, info.presentationTimeUs);
@@ -115,7 +170,7 @@ public final class DecoderSurfaceTest implements EglRenderer.Output {
                     decoder.setOutputSurface(original);
                 }
             }
-            assertEquals(FRAMES.length, shown);
+            assertEquals(pictures.length, shown);
             assertTrue(submitted.isEmpty());
         } finally {
             if (decoder != null) decoder.release();
@@ -130,7 +185,7 @@ public final class DecoderSurfaceTest implements EglRenderer.Output {
     }
 
     @Override public void checkFirstFrame(Resolution.Size size) {
-        if (!WINDOW.equals(size)) throw new IllegalStateException("Wrong window size " + size);
+        if (!window.equals(size)) throw new IllegalStateException("Wrong window size " + size);
     }
 
     private static final class Display implements AutoCloseable {
@@ -177,8 +232,8 @@ public final class DecoderSurfaceTest implements EglRenderer.Output {
 
     @Override public Context context() { return ApplicationProvider.getApplicationContext(); }
     @Override public boolean canStream() { return false; }
-    @Override public Resolution.Size screen() { return WINDOW; }
-    @Override public Resolution.Size source() { return VIDEO; }
+    @Override public Resolution.Size screen() { return window; }
+    @Override public Resolution.Size source() { return source; }
     @Override public long nominalFrameInterval() { return 33_333_333L; }
     @Override public int thermalStatus() { return 0; }
     @Override public StatusIndicator.Layout statusLayout() { return null; }
