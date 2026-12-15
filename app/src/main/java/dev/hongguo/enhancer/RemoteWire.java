@@ -72,30 +72,78 @@ final class RemoteWire {
         if (data.length == 0 || data.length >= MAX_CONFIG || (codec != AVC && codec != HEVC)) {
             throw new IOException("无效的视频参数");
         }
-        byte[][] sets = new byte[codec == AVC ? 2 : 3][];
-        int offset = 0;
-        while (offset < data.length) {
-            int prefix = startCode(data, offset);
-            if (prefix == 0) throw new IOException("缺少视频参数起始码");
-            int start = offset + prefix;
-            offset = start;
-            while (offset < data.length && startCode(data, offset) == 0) offset++;
-            if (offset - start <= (codec == AVC ? 1 : 2) || data[start] < 0) {
-                throw new IOException("视频参数不完整");
-            }
-            int index = codec == AVC ? (data[start] & 31) - 7 : ((data[start] >> 1) & 63) - 32;
-            if (index >= 0 && index < sets.length) {
-                sets[index] = ByteBuffer.allocate(4 + offset - start).putInt(1)
+        EncoderStream parser = new EncoderStream(codec);
+        EncoderOutput result = parser.parse(data, false);
+        if (result.video() != null || result.config() == null) throw new IOException("回传解码参数无效");
+        return codec == AVC ? parser.sets : new byte[][]{result.config()};
+    }
+
+    record EncoderOutput(byte[] config, byte[] video, boolean key) {}
+
+    /** Encoders can split CSD across buffers or include the first picture in a config buffer. */
+    static final class EncoderStream {
+        private final int codec;
+        private final byte[][] sets;
+        private boolean configured;
+
+        EncoderStream(int codec) {
+            if (codec != AVC && codec != HEVC) throw new IllegalArgumentException("Unsupported codec");
+            this.codec = codec;
+            sets = new byte[codec == AVC ? 2 : 3][];
+        }
+
+        EncoderOutput consume(byte[] raw, boolean key) throws IOException {
+            return parse(annexB(raw), key);
+        }
+
+        private EncoderOutput parse(byte[] data, boolean key) throws IOException {
+            int header = codec == AVC ? 1 : 2;
+            boolean picture = false;
+            int offset = 0;
+            while (offset < data.length) {
+                int prefix = startCode(data, offset);
+                int start = offset + prefix;
+                if (prefix == 0 || data.length - start <= header || data[start] < 0) {
+                    throw new IOException("视频编码单元不完整");
+                }
+                int type = codec == AVC ? data[start] & 31 : (data[start] >> 1) & 63;
+                if (codec == AVC ? type >= 1 && type <= 5 : type <= 31) {
+                    // Keep the original access unit, including SEI and any additional slices.
+                    picture = true;
+                    key |= codec == AVC ? type == 5 : type >= 16 && type <= 21;
+                    break;
+                }
+                offset = start;
+                while (offset < data.length && startCode(data, offset) == 0) offset++;
+                if (offset - start <= header) throw new IOException("视频参数不完整");
+                int index = type - (codec == AVC ? 7 : 32);
+                if (index < 0 || index >= sets.length) continue;
+                if (offset - start + 4 >= MAX_CONFIG) throw new IOException("视频参数过大");
+                byte[] unit = ByteBuffer.allocate(4 + offset - start).putInt(1)
                         .put(data, start, offset - start).array();
+                if (configured && !Arrays.equals(sets[index], unit)) {
+                    throw new IOException("上传编码配置变化，需要重新连接");
+                }
+                sets[index] = unit;
             }
+            byte[] config = null;
+            if (!configured) {
+                int length = 0;
+                for (byte[] unit : sets) {
+                    if (unit == null) {
+                        if (picture) throw new IOException("首帧之前没有完整的上传编码参数");
+                        return new EncoderOutput(null, null, false);
+                    }
+                    length += unit.length;
+                }
+                if (length >= MAX_CONFIG) throw new IOException("视频参数过大");
+                ByteBuffer joined = ByteBuffer.allocate(length);
+                for (byte[] unit : sets) joined.put(unit);
+                config = joined.array();
+                configured = true;
+            }
+            return new EncoderOutput(config, picture ? data : null, picture && key);
         }
-        int length = 0;
-        for (byte[] unit : sets) {
-            if (unit == null) throw new IOException("缺少解码必需的视频参数集");
-            length += unit.length;
-        }
-        if (codec == AVC) return sets;
-        return new byte[][]{ByteBuffer.allocate(length).put(sets[0]).put(sets[1]).put(sets[2]).array()};
     }
 
     private static int startCode(byte[] data, int i) {

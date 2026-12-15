@@ -75,6 +75,44 @@ public class RemoteWireTest {
         assertEquals(0x67, annex[4]);
     }
 
+    @Test public void splitParameterBuffersSendOneConfigWithoutConsumingAPicture() throws Exception {
+        var stream = new RemoteWire.EncoderStream(RemoteWire.AVC);
+        byte[] sps = {0, 0, 1, 0x67, 2};
+        byte[] pps = {0, 0, 1, 0x68, 3};
+        var first = stream.consume(sps, false);
+        assertNull(first.config());
+        assertNull(first.video());
+        var second = stream.consume(pps, false);
+        assertArrayEquals(new byte[]{0,0,0,1,0x67,2,0,0,0,1,0x68,3}, second.config());
+        assertNull(second.video());
+        assertNull(stream.consume(sps, false).config());
+        var picture = stream.consume(new byte[]{0,0,0,2,0x65,42}, false);
+        assertTrue(picture.key());
+        assertNull(picture.config());
+        assertArrayEquals(new byte[]{0,0,0,1,0x65,42}, picture.video());
+        assertThrows(IOException.class, () -> stream.consume(new byte[]{0,0,1,0x68,4}, false));
+    }
+
+    @Test public void combinedKeyframeAndParametersKeepTheFirstPictureForBothCodecs() throws Exception {
+        byte[] avc = {0,0,1,0x67,2, 0,0,1,0x68,3, 0,0,1,0x65,4};
+        byte[] hevc = {0,0,0,1,0x40,1,1, 0,0,1,0x42,1,2, 0,0,1,0x44,1,3, 0,0,1,0x26,1,4};
+        for (int codec : new int[]{RemoteWire.AVC, RemoteWire.HEVC}) {
+            var stream = new RemoteWire.EncoderStream(codec);
+            byte[] raw = codec == RemoteWire.AVC ? avc : hevc;
+            var unit = stream.consume(raw, false);
+            assertTrue(unit.key());
+            assertArrayEquals(raw, unit.video());
+            assertEquals(codec == RemoteWire.AVC ? 2 : 1, RemoteWire.codecData(unit.config(), codec).length);
+            assertNull(stream.consume(raw, true).config());
+            assertThrows(IOException.class, () -> RemoteWire.codecData(raw, codec));
+        }
+    }
+
+    @Test public void firstPictureNeedsCompleteCodecParameters() {
+        var stream = new RemoteWire.EncoderStream(RemoteWire.AVC);
+        assertThrows(IOException.class, () -> stream.consume(new byte[]{0,0,1,0x65,3}, true));
+    }
+
     @Test public void lengthPrefixesBecomeAnnexB() throws Exception {
         byte[] input = {0, 0, 0, 2, 0x67, 0x11, 0, 0, 0, 2, 0x68, 0x22};
         byte[] expected = {0, 0, 0, 1, 0x67, 0x11, 0, 0, 0, 1, 0x68, 0x22};

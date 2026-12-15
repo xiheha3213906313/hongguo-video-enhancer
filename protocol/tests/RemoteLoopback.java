@@ -43,16 +43,23 @@ public final class RemoteLoopback {
             var out = new DataOutputStream(socket.getOutputStream());
             RemoteWire.write(out, RemoteWire.START, spec.start(codec));
             expect(in, RemoteWire.READY);
-            RemoteWire.write(out, RemoteWire.CONFIG, expect(upload, RemoteWire.CONFIG));
+            var stream = new RemoteWire.EncoderStream(codec);
+            byte[] initial = expect(upload, RemoteWire.CONFIG);
+            for (byte[] csd : RemoteWire.codecData(initial, codec)) {
+                var event = stream.consume(csd, false);
+                if (event.video() != null) throw new AssertionError("Parameters mistaken for a picture");
+                if (event.config() != null) RemoteWire.write(out, RemoteWire.CONFIG, event.config());
+            }
             var frames = new RemoteFrames();
             long now = System.nanoTime() - 1_000_000_000L;
             for (int i = 0; i < 4; i++) {
                 byte[] sample = expect(upload, RemoteWire.FRAME);
                 long capture = now + i * 33_333_333L;
                 if (!frames.submit(capture, i * 33_333L, spec.fps())) throw new AssertionError("Unexpected backpressure");
-                var frame = frames.encoded(capture / 1000, sample[0] != 0);
-                byte[] unit = RemoteWire.annexB(Arrays.copyOfRange(sample, 1, sample.length));
-                RemoteWire.write(out, RemoteWire.FRAME, frame.withVideo(unit));
+                var unit = stream.consume(Arrays.copyOfRange(sample, 1, sample.length), sample[0] != 0);
+                if (unit.video() == null || unit.config() != null) throw new AssertionError("Lost upload frame");
+                var frame = frames.encoded(capture / 1000, unit.key());
+                RemoteWire.write(out, RemoteWire.FRAME, frame.withVideo(unit.video()));
                 if (i == 0) {
                     byte[] config = expect(in, RemoteWire.CONFIG);
                     byte[][] csd = RemoteWire.codecData(config, codec);

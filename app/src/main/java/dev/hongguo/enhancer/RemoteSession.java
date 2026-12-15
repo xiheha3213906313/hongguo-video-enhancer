@@ -14,7 +14,7 @@ import android.os.HandlerThread;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
 import android.view.Surface;
-import java.io.ByteArrayOutputStream;
+import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.FileInputStream;
@@ -59,7 +59,6 @@ final class RemoteSession implements AutoCloseable {
     private MediaCodec encoder;
     private MediaCodec decoder;
     private volatile int codec;
-    private byte[] uploadConfig;
     private final boolean avcOnly;
 
     RemoteSession(Context app, RemoteSpec spec, Surface decoderSurface, boolean avcOnly, Runnable changed) {
@@ -175,7 +174,8 @@ final class RemoteSession implements AutoCloseable {
         try {
             ParcelFileDescriptor active = pipe;
             if (active == null) return;
-            DataOutputStream out = new DataOutputStream(new FileOutputStream(active.getFileDescriptor()));
+            DataOutputStream out = new DataOutputStream(new BufferedOutputStream(
+                    new FileOutputStream(active.getFileDescriptor())));
             while (!closed.get()) {
                 RemoteWire.Packet next = outgoing.poll(500, java.util.concurrent.TimeUnit.MILLISECONDS);
                 if (next != null) RemoteWire.write(out, next.type(), next.payload());
@@ -217,6 +217,7 @@ final class RemoteSession implements AutoCloseable {
         String name = hardwareCodec(mime, spec.input(), spec.fps(), true);
         if (name == null) throw new IOException("没有可用的硬件编码器");
         codec = choice;
+        RemoteWire.EncoderStream upload = new RemoteWire.EncoderStream(choice);
         encoder = MediaCodec.createByCodecName(name);
         MediaFormat format = MediaFormat.createVideoFormat(mime, spec.input().width(), spec.input().height());
         format.setInteger(MediaFormat.KEY_PROFILE, choice == RemoteWire.HEVC
@@ -235,8 +236,6 @@ final class RemoteSession implements AutoCloseable {
                 try {
                     // Codec configuration can share a timestamp with the first keyframe.
                     if (source != encoder || info.size <= 0 || closed.get()) return;
-                    boolean configBuffer = (info.flags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0;
-                    if (configBuffer && uploadConfig != null) return;
                     if (info.size > RemoteWire.MAX_PACKET - RemoteWire.META_SIZE - 1) {
                         throw new IOException("上传视频帧过大");
                     }
@@ -245,15 +244,12 @@ final class RemoteSession implements AutoCloseable {
                     byte[] bytes = new byte[info.size];
                     buffer.position(info.offset);
                     buffer.get(bytes);
-                    byte[] unit = RemoteWire.annexB(bytes);
-                    if (configBuffer) {
-                        configureUpload(unit);
-                        return;
-                    }
-                    if (uploadConfig == null) throw new IOException("首帧之前没有上传编码参数");
-                    Frame frame = frames.encoded(info.presentationTimeUs,
+                    RemoteWire.EncoderOutput unit = upload.consume(bytes,
                             (info.flags & MediaCodec.BUFFER_FLAG_KEY_FRAME) != 0);
-                    send(RemoteWire.FRAME, frame.withVideo(unit));
+                    if (unit.config() != null) send(RemoteWire.CONFIG, unit.config());
+                    if (unit.video() == null) return;
+                    Frame frame = frames.encoded(info.presentationTimeUs, unit.key());
+                    send(RemoteWire.FRAME, frame.withVideo(unit.video()));
                 } catch (IOException | RuntimeException invalid) {
                     fail("手机上传编码失败", invalid);
                 } finally {
@@ -263,34 +259,24 @@ final class RemoteSession implements AutoCloseable {
             @Override public void onOutputFormatChanged(MediaCodec codec, MediaFormat format) {
                 if (codec != encoder || closed.get()) return;
                 try {
-                    ByteArrayOutputStream parameters = new ByteArrayOutputStream();
                     for (String key : new String[]{"csd-0", "csd-1", "csd-2"}) {
                         ByteBuffer value = format.getByteBuffer(key);
                         if (value == null || !value.hasRemaining()) continue;
                         byte[] bytes = new byte[value.remaining()];
                         value.duplicate().get(bytes);
-                        byte[] unit = RemoteWire.annexB(bytes);
-                        parameters.write(unit, 0, unit.length);
+                        RemoteWire.EncoderOutput unit = upload.consume(bytes, false);
+                        if (unit.config() != null) send(RemoteWire.CONFIG, unit.config());
                     }
-                    if (parameters.size() != 0) configureUpload(parameters.toByteArray());
                 } catch (IOException | RuntimeException invalid) {
                     fail("手机上传编码配置无效", invalid);
                 }
             }
             @Override public void onError(MediaCodec source, MediaCodec.CodecException error) {
-                fail("手机上传编码故障", error);
+                if (source == encoder) fail("手机上传编码故障", error);
             }
         }, codecs);
         encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
         encoderSurface = encoder.createInputSurface();
-    }
-
-    private void configureUpload(byte[] config) throws IOException {
-        if (config.length == 0 || config.length >= RemoteWire.MAX_CONFIG) throw new IOException("上传编码参数大小无效");
-        if (Arrays.equals(uploadConfig, config)) return;
-        if (uploadConfig != null) throw new IOException("上传编码配置变化，需要重新连接");
-        uploadConfig = config;
-        send(RemoteWire.CONFIG, config);
     }
 
     private boolean supportsDecoder(int choice) {
@@ -342,7 +328,7 @@ final class RemoteSession implements AutoCloseable {
             }
             @Override public void onOutputFormatChanged(MediaCodec source, MediaFormat format) {}
             @Override public void onError(MediaCodec source, MediaCodec.CodecException error) {
-                fail("远程回传解码故障", error);
+                if (source == decoder) fail("远程回传解码故障", error);
             }
         }, codecs);
         decoder.configure(format, decoderSurface, null, 0);
