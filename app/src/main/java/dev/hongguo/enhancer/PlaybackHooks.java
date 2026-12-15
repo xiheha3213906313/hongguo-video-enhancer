@@ -1042,7 +1042,10 @@ final class PlaybackHooks implements CodecObserver.Listener {
 
     private void targetChanged(ViewTargets.Target target) {
         Session session = outputs.get(target);
-        if (session == null) return;
+        if (session == null) {
+            retryDecoderFor(target);
+            return;
+        }
         Render active = session.render;
         session.foreground = target.inForeground();
         boolean eligible = session.hostReady();
@@ -1059,6 +1062,28 @@ final class PlaybackHooks implements CodecObserver.Listener {
         if (!eligible && active == null) return;
         if (session.awaitingHost) session.owner.post(session::applyLatest);
         else if (active == null && target.visible) session.owner.post(session::showOriginal);
+    }
+
+    // In a pooled player, MediaCodec.start() can precede TextureView registration.
+    // Retry only after the actual display is known. Never match on dimensions alone.
+    private void retryDecoderFor(ViewTargets.Target target) {
+        if (target.secure || !target.visible || target.host() != PlaybackScene.Host.ACCEPT
+                || !PlaybackScene.codecTarget(target.tagged, target.viewport, target.screen)) return;
+        ArrayList<MediaCodec> candidates;
+        synchronized (codecs) {
+            if (codecs.isEmpty()) return;
+            candidates = new ArrayList<>(codecs.keySet());
+        }
+        for (MediaCodec codec : candidates) {
+            CodecBinding binding = codecs.get(codec);
+            if (binding == null || !binding.started || binding.format.restricted()) continue;
+            Surface display = binding.display.get();
+            ViewTargets.Destination destination = display == null ? null : targets.get(display);
+            if (destination != null && destination.target() == target) {
+                adoptCodec(codec, binding);
+                if (outputs.containsKey(target)) return;
+            }
+        }
     }
 
     private static String describe(ViewTargets.Target target) {

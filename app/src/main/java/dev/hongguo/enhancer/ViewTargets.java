@@ -404,6 +404,8 @@ final class ViewTargets {
         if (previousOwner != null && previousOwner != target) {
             destroyed.accept(previousOwner, "display texture moved to another view");
         }
+        // watch() may have announced the view before the texture-to-window map existed.
+        changed.accept(target);
     }
 
     private void watchHolder(SurfaceView video) {
@@ -447,6 +449,7 @@ final class ViewTargets {
                 target.holderSurface = new WeakReference<>(current);
                 surfaces.put(current, target);
                 target.update();
+                if (previous != current) changed.accept(target);
             }
         });
     }
