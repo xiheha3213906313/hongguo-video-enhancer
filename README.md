@@ -142,7 +142,7 @@ adb install -r app/build/outputs/apk/compact/app-compact.apk
 | 命令 | 依赖与检查内容 |
 | --- | --- |
 | `python3 tools/verify.py android` | 上述 Android 构建环境。运行单元测试、Lint，构建三个 APK 和设备测试包，检查入口、资源、架构、JNI 及对齐 |
-| `python3 tools/verify.py device` | 已连接的 Android 设备或模拟器，需支持 OpenGL ES 3.0。运行设置页和本机合成图实测，无需安装红果。会安装测试 APK，建议用测试设备 |
+| `python3 tools/verify.py device` | 已连接的 Android 设备或模拟器，需支持 OpenGL ES 3.0。启动设置页，验证本机合成图、H.264 解码器切换到 FSR 1、首帧超时后恢复原画。无需安装红果。会安装测试 APK，建议用测试设备 |
 | `python3 tools/verify.py server` | JDK 17、OpenSSL、PyAV 和 NumPy。运行 CPU 自检及 Java 客户端与 Python 服务端的 TLS 回环，覆盖 AVC、HEVC、错误证书与错误密钥 |
 | `python3 tools/verify.py wire` | Swift 6.2 以上可在 Linux 测协议。macOS 同时解析 MLX 依赖，需要 Swift 6.3 以上 |
 | `python3 tools/verify.py mac` | Apple 芯片 Mac 和上述 Xcode 工具链。构建并检查应用签名 |

@@ -98,6 +98,13 @@ final class PlaybackHooks implements CodecObserver.Listener {
             display = new WeakReference<>(surface);
             this.format = format;
         }
+
+        boolean feeds(Session session, Surface renderInput) {
+            Surface surface = display.get();
+            if (surface == null || engine != session.engine || engine.session != session) return false;
+            return surface == session.original || surface == renderInput
+                    || (session.path == OutputPath.TEXTURE && surface == session.player.get());
+        }
     }
 
     private enum OutputPath {
@@ -940,8 +947,17 @@ final class PlaybackHooks implements CodecObserver.Listener {
     @Override public Surface changingSurface(MediaCodec codec, Surface surface) {
         if (Boolean.TRUE.equals(restoring.get())) return surface;
         CodecBinding binding = codecs.get(codec);
-        if (binding != null && binding.format.restricted() && decoderInputs.containsKey(surface)) {
-            return configuring(surface, binding.format);
+        if (binding == null) return surface;
+        if (binding.format.restricted()) {
+            return decoderInputs.containsKey(surface) ? configuring(surface, binding.format) : surface;
+        }
+        // Players often reassert the same display on resume. Its EGL producer is still attached.
+        Session direct = players.get(codec);
+        if (direct != null && direct.path == OutputPath.CODEC && direct.original == surface
+                && direct.current() && direct.hostReady() && !direct.restoringOriginal
+                && !direct.target.secure && !direct.engine.restricted()) {
+            Render active = direct.render;
+            if (active != null && active.input.isValid()) return active.input;
         }
         return surface;
     }
@@ -977,9 +993,17 @@ final class PlaybackHooks implements CodecObserver.Listener {
         if (binding.engine.codec != binding || binding.engine.session != null) return;
         Session next = eligibleSession(codec, codec, setter, new Object[]{original}, original,
                 binding.engine, OutputPath.CODEC);
-        if (next != null && codecs.get(codec) == binding && !outputs.containsKey(target)) {
-            bindSession(codec, next, null);
+        if (next == null) return;
+        synchronized (players) {
+            // Unlike an explicit player setter this is only a fallback. Never displace an
+            // owner that claimed the window while settings or codec metadata were loading.
+            if (codecs.get(codec) != binding || binding.engine.codec != binding
+                    || binding.engine.session != null || players.containsKey(codec)
+                    || !next.destinationValid() || outputs.putIfAbsent(next.target, next) != null) return;
+            players.put(codec, next);
+            binding.engine.session = next;
         }
+        next.onBound();
     }
 
     @Override public void flushed(MediaCodec codec) {
@@ -1469,7 +1493,7 @@ final class PlaybackHooks implements CodecObserver.Listener {
             CodecBinding codec = session.engine.codec;
             if (!canPresent() || !session.foreground || !session.target.inForeground()
                     || !session.playing || !session.target.visible || session.awaitingHost) return false;
-            boolean eligible = codec != null && codec.started && codec.format.sdr()
+            boolean eligible = codec != null && codec.started && codec.format.sdr() && codec.feeds(session, input)
                     && codec == session.engine.codec && session.engine.remoteSdr;
             if (!eligible && !reportedLocalOnly) {
                 reportedLocalOnly = true;
