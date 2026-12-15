@@ -46,7 +46,8 @@ final class RemoteSession implements AutoCloseable {
     private final AtomicBoolean started = new AtomicBoolean();
     private final AtomicInteger incomingCount = new AtomicInteger();
     private final RemoteFrames frames = new RemoteFrames();
-    private final ArrayBlockingQueue<RemoteWire.Packet> outgoing = new ArrayBlockingQueue<>(IN_FLIGHT);
+    // A codec configuration can accompany the first batch of pictures.
+    private final ArrayBlockingQueue<RemoteWire.Packet> outgoing = new ArrayBlockingQueue<>(IN_FLIGHT + 1);
     private final ArrayDeque<Integer> decoderInputs = new ArrayDeque<>();
     private final ArrayDeque<Encoded> decoderQueue = new ArrayDeque<>();
     private final Map<Long, Frame> decoding = new LinkedHashMap<>();
@@ -212,16 +213,10 @@ final class RemoteSession implements AutoCloseable {
         }
     }
 
-    private void openEncoder(int choice) throws IOException {
-        String mime = mime(choice);
-        String name = hardwareCodec(mime, spec.input(), spec.fps(), true);
-        if (name == null) throw new IOException("没有可用的硬件编码器");
-        codec = choice;
-        RemoteWire.EncoderStream upload = new RemoteWire.EncoderStream(choice);
-        encoder = MediaCodec.createByCodecName(name);
-        MediaFormat format = MediaFormat.createVideoFormat(mime, spec.input().width(), spec.input().height());
-        format.setInteger(MediaFormat.KEY_PROFILE, choice == RemoteWire.HEVC
-                ? MediaCodecInfo.CodecProfileLevel.HEVCProfileMain : MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline);
+    static MediaFormat uploadFormat(RemoteSpec spec, int choice) {
+        MediaFormat format = MediaFormat.createVideoFormat(mime(choice), spec.input().width(), spec.input().height());
+        // ACodec rejects an explicit AVC/HEVC profile without a matching level (-38).
+        // Let the encoder negotiate both for the actual dimensions, bit rate and fps.
         format.setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface);
         format.setInteger(MediaFormat.KEY_BIT_RATE, spec.uploadMbps() * 1_000_000);
         format.setInteger(MediaFormat.KEY_FRAME_RATE, spec.fps());
@@ -230,6 +225,16 @@ final class RemoteSession implements AutoCloseable {
         format.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
         format.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
         if (Build.VERSION.SDK_INT >= 29) format.setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0);
+        return format;
+    }
+
+    private void openEncoder(int choice) throws IOException {
+        String name = hardwareCodec(mime(choice), spec.input(), spec.fps(), true);
+        if (name == null) throw new IOException("没有可用的硬件编码器");
+        codec = choice;
+        RemoteWire.EncoderStream upload = new RemoteWire.EncoderStream(choice);
+        encoder = MediaCodec.createByCodecName(name);
+        MediaFormat format = uploadFormat(spec, choice);
         encoder.setCallback(new MediaCodec.Callback() {
             @Override public void onInputBufferAvailable(MediaCodec codec, int index) {}
             @Override public void onOutputBufferAvailable(MediaCodec source, int index, MediaCodec.BufferInfo info) {
@@ -300,6 +305,8 @@ final class RemoteSession implements AutoCloseable {
             format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
         }
         decoder.setCallback(new MediaCodec.Callback() {
+            private long lastDropReport;
+
             @Override public void onInputBufferAvailable(MediaCodec source, int index) {
                 if (source != decoder || closed.get()) return;
                 decoderInputs.addLast(index);
@@ -315,8 +322,15 @@ final class RemoteSession implements AutoCloseable {
                     return;
                 }
                 Frame frame = decoding.remove(info.presentationTimeUs);
-                if (frame == null || closed.get() || System.nanoTime() - frame.captureNs() > RemoteFrames.MAX_AGE_NS) {
+                long now = System.nanoTime();
+                if (frame == null || closed.get() || now - frame.captureNs() > RemoteFrames.MAX_AGE_NS) {
                     releaseOutput(source, index, false);
+                    if (!closed.get() && (lastDropReport == 0 || now - lastDropReport >= 5_000_000_000L)) {
+                        lastDropReport = now;
+                        Diagnostics.info(frame == null ? "回传帧时间戳无法匹配，已丢弃"
+                                : "回传帧超时，已丢弃 · 采集至解码 " + (now - frame.captureNs()) / 1_000_000L
+                                        + " ms，时限 " + RemoteFrames.MAX_AGE_NS / 1_000_000L + " ms");
+                    }
                     return;
                 }
                 try {
@@ -348,6 +362,7 @@ final class RemoteSession implements AutoCloseable {
             decoding.put(pts, unit.frame());
             decoder.queueInputBuffer(index, 0, unit.data().length, pts,
                     unit.frame().key() ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+            frames.decoderAccepted(unit.frame());
         }
     }
 

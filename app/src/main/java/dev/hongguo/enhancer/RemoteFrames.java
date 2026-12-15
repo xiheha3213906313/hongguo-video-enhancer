@@ -2,8 +2,10 @@ package dev.hongguo.enhancer;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.Set;
 
 /** Metadata for a single codec generation. Never associate an old frame with a new session. */
 final class RemoteFrames {
@@ -22,6 +24,7 @@ final class RemoteFrames {
 
     private final Map<Long, Frame> encoding = new LinkedHashMap<>();
     private final Map<Long, Frame> sent = new LinkedHashMap<>();
+    private final Set<Long> waitingForDecoder = new HashSet<>();
     private final Map<Long, Frame> released = new LinkedHashMap<>();
     private long sequence;
     private long lastInputNs;
@@ -30,8 +33,10 @@ final class RemoteFrames {
     private boolean returned;
 
     synchronized boolean submit(long captureNs, long ptsUs, int fps) {
+        // Keep one budget across the encoder, server and decoder startup. A fast uploader
+        // must not fill the return queue while MediaCodec is still configuring its surface.
         if (captureNs <= 0 || (sequence > 0 && captureNs - lastInputNs < 900_000_000L / fps)
-                || encoding.size() >= IN_FLIGHT) return false;
+                || encoding.size() + sent.size() + waitingForDecoder.size() >= IN_FLIGHT) return false;
         lastInputNs = captureNs;
         encoding.put(captureNs / 1000, new Frame(++sequence, ptsUs, captureNs, false, 0));
         return true;
@@ -49,8 +54,6 @@ final class RemoteFrames {
         encoding.keySet().removeIf(pts -> pts < captureUs);
         Frame result = new Frame(input.sequence(), input.ptsUs(), input.captureNs(), key, 0);
         uploaded = true;
-        // A server may deliberately skip decoded frames. Memory must still be bounded.
-        if (sent.size() >= 64) throw new IOException("等待回传帧超时");
         sent.put(result.sequence(), result);
         return result;
     }
@@ -71,8 +74,14 @@ final class RemoteFrames {
             throw new IOException("无效的回传帧序号、时钟、关键帧或模型");
         }
         returned = true;
+        // A response also retires earlier frames skipped by the server.
         sent.keySet().removeIf(id -> id <= sequence);
+        waitingForDecoder.add(sequence);
         return new Frame(sequence, pts, capture, flags == 1, model);
+    }
+
+    synchronized void decoderAccepted(Frame frame) {
+        waitingForDecoder.remove(frame.sequence());
     }
 
     synchronized void release(Frame frame) {

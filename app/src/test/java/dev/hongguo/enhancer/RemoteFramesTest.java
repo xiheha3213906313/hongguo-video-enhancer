@@ -23,6 +23,7 @@ public class RemoteFramesTest {
         long delta = (FIRST + STEP) / 1000 - FIRST / 1000;
         RemoteFrames.Frame second = frames.encoded(delta, false);
         RemoteFrames.Frame response = frames.receive(reply(first, true, MODE), MODE, FIRST + STEP);
+        frames.decoderAccepted(response);
         assertEquals(VideoAlgorithm.REMOTE_RTX_HIGH, response.algorithm());
         frames.release(response);
         assertEquals(response, frames.take(FIRST / 1000 * 1000));
@@ -44,6 +45,28 @@ public class RemoteFramesTest {
         assertThrows(IOException.class, () -> frames.receive(good, MODE, FIRST - 1));
         assertEquals(1, frames.receive(good, MODE, FIRST).sequence());
         assertThrows(IOException.class, () -> frames.receive(good, MODE, FIRST));
+    }
+
+    @Test public void startupBackpressureIncludesNetworkAndPendingDecoderInput() throws Exception {
+        RemoteFrames frames = new RemoteFrames();
+        RemoteFrames.Frame[] sent = new RemoteFrames.Frame[RemoteFrames.IN_FLIGHT];
+        for (int i = 0; i < sent.length; i++) {
+            long capture = FIRST + i * STEP;
+            assertTrue(frames.submit(capture, i, 30));
+            sent[i] = frames.encoded(capture / 1000, i == 0);
+        }
+        long now = FIRST + sent.length * STEP;
+        assertFalse(frames.submit(now, 5, 30));
+        for (int i = 0; i < sent.length; i++) {
+            sent[i] = frames.receive(reply(sent[i], i == 0, MODE), MODE, now);
+            assertFalse(frames.submit(now, 5, 30));
+        }
+        frames.decoderAccepted(sent[0]);
+        assertTrue(frames.submit(now, 5, 30));
+        frames.decoderAccepted(sent[0]); // A duplicate completion cannot return a second slot.
+        assertFalse(frames.submit(now + STEP, 6, 30));
+        frames.decoderAccepted(sent[1]);
+        assertTrue(frames.submit(now + STEP, 6, 30));
     }
 
     @Test public void acceptsDroppedFramesAndBoundsQueue() throws Exception {

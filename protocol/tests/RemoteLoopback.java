@@ -72,6 +72,7 @@ public final class RemoteLoopback {
                     throw new AssertionError("Frame associated with wrong request");
                 }
                 RemoteWire.write(replies, RemoteWire.FRAME, reply);
+                frames.decoderAccepted(result);
             }
         }
     }

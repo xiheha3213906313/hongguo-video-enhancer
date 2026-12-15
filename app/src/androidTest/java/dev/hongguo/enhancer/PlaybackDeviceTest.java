@@ -2,8 +2,10 @@ package dev.hongguo.enhancer;
 
 import android.content.Context;
 import android.database.Cursor;
+import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
+import android.view.Surface;
 
 import androidx.test.core.app.ActivityScenario;
 import androidx.test.core.app.ApplicationProvider;
@@ -58,6 +60,31 @@ public final class PlaybackDeviceTest {
         assertTrue(CodecMetadata.read(video, false).restricted());
         assertTrue(CodecMetadata.read(MediaFormat.createVideoFormat("video/dolby-vision", 1920, 1080), false)
                 .restricted());
+    }
+
+    @Test public void uploadEncoderAcceptsSurfaceFormatWithoutAForcedProfile() throws Exception {
+        RemoteSpec spec = RemoteSpec.plan(new Resolution.Size(320, 240), new Resolution.Size(640, 480),
+                33_333_333L, RemoteWire.PASSTHROUGH, 360, 1, 2);
+        for (int codec : new int[]{RemoteWire.AVC, RemoteWire.HEVC}) {
+            MediaFormat format = RemoteSession.uploadFormat(spec, codec);
+            assertFalse(format.containsKey(MediaFormat.KEY_PROFILE));
+            assertFalse(format.containsKey(MediaFormat.KEY_LEVEL));
+            assertTrue(CodecMetadata.read(format, false).sdr());
+        }
+        // The emulator's software AVC component uses the same ACodec parameter checks
+        // as OMX hardware encoders. Production playback still selects hardware only.
+        MediaCodec encoder = MediaCodec.createEncoderByType("video/avc");
+        Surface input = null;
+        try {
+            encoder.configure(RemoteSession.uploadFormat(spec, RemoteWire.AVC),
+                    null, null, MediaCodec.CONFIGURE_FLAG_ENCODE);
+            input = encoder.createInputSurface();
+            encoder.start();
+            assertTrue(input.isValid());
+        } finally {
+            encoder.release();
+            if (input != null) input.release();
+        }
     }
 
     @Test public void localPipelineRendersSyntheticPixelsAndReleasesBetweenModels() throws Exception {

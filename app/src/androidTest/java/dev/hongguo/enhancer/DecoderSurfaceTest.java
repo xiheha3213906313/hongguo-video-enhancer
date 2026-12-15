@@ -97,6 +97,7 @@ public final class DecoderSurfaceTest implements EglRenderer.Output {
                 assertEquals(i + 1, returned.sequence());
                 assertEquals(VideoAlgorithm.REMOTE_PASSTHROUGH, returned.algorithm());
                 pictures[i] = Arrays.copyOfRange(response, RemoteWire.META_SIZE, response.length);
+                frames.decoderAccepted(returned);
             }
             source = spec.output();
             return config;

@@ -37,8 +37,10 @@ Uploaded frames use model 0. When the phone requests a specific model, the retur
 
 Only the phone interprets capture time for latency and discard decisions. The source PTS is passed through and its clock domain depends on the original playback route. Overflow or a format reset reconnects with fresh codec parameters and keyframes. Apply overload shedding to decoded images before inference. Preserve compressed reference frames until a new keyframe resets the stream.
 
+Android limits the outstanding work to four pictures from submission to the upload encoder until the return decoder accepts the compressed data. When all four slots are occupied, it skips new captures before encoding and continues local playback. This also limits the burst while the phone creates the return decoder. Later sequence numbers retire earlier pictures skipped by the server. The phone discards decoded pictures older than 100 ms.
+
 ## Local verification
 
 Run `python3 tools/verify.py server` in the repository root with JDK 17, OpenSSL, PyAV 17.0.1 and NumPy. This compiles the same Java TLS, wire, stream sizing and frame tracking code used by Android. It checks certificate and secret rejection, then connects to a loopback Python diagnostic server using short-lived test credentials. Four synthetic frames per codec are returned and decoded. The test checks metadata, picture dimensions and luma. No GPU or personal pairing credentials are used.
 
-Run `python3 tools/verify.py wire` for Swift wire-format tests. Neither check measures phone codec latency or GPU model quality. Use a real device to verify the 100 ms age limit, visibly changing frames and immediate local fallback on disconnect.
+Run `python3 tools/verify.py wire` for Swift wire-format tests. Use `python3 tools/verify.py device-server` with one Android test device for the Android TLS implementation, the Python diagnostic server and MediaCodec playback. It installs the debug build and its test package, uses a temporary ADB reverse mapping and buffers the sample before playback. Use a physical device to measure latency, model quality and fallback on disconnect.
