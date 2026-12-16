@@ -33,6 +33,7 @@ import java.util.Base64;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 import static android.opengl.EGL14.*;
 import static org.junit.Assert.*;
@@ -54,6 +55,7 @@ public final class DecoderSurfaceTest implements EglRenderer.Output {
     private final LinkedBlockingQueue<Boolean> displayed = new LinkedBlockingQueue<>();
     private final LinkedBlockingQueue<VideoAlgorithm> submitted = new LinkedBlockingQueue<>();
     private final CompletableFuture<String> failure = new CompletableFuture<>();
+    private final CompletableFuture<Resolution.Size> initialSize = new CompletableFuture<>();
 
     @Test public void decoderCanSwitchToFsrAndResumeOriginalAfterTimeout() throws Exception {
         byte[] config = Base64.getDecoder().decode(CONFIG);
@@ -127,7 +129,20 @@ public final class DecoderSurfaceTest implements EglRenderer.Output {
             decoder = MediaCodec.createDecoderByType("video/avc");
             decoder.configure(format, original, null, 0);
             decoder.start();
-            decoder.setOutputSurface(renderer.awaitInput(6000));
+            // Hold the size until the short synchronous wait expires. The same
+            // renderer must finish asynchronously, without stalling the owner.
+            assertThrows(TimeoutException.class, () -> renderer.awaitInput(1));
+            Handler owner = new Handler(Looper.getMainLooper());
+            CompletableFuture<Surface> input = new CompletableFuture<>();
+            renderer.whenInputReady(owner, 6000, (surface, error) -> {
+                if (error != null) input.completeExceptionally(error);
+                else if (Looper.myLooper() != owner.getLooper()) {
+                    input.completeExceptionally(new AssertionError("Wrong binding thread"));
+                } else input.complete(surface);
+            });
+            assertTrue(owner.post(() -> initialSize.complete(source)));
+            Surface enhanced = input.get(8, TimeUnit.SECONDS);
+            decoder.setOutputSurface(enhanced);
             renderer.accepted();
 
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
@@ -168,12 +183,15 @@ public final class DecoderSurfaceTest implements EglRenderer.Output {
                     renderer.expectFirstFrame(100);
                     renderer.expectFirstFrame(60_000);
                     assertTrue(failure.get(5, TimeUnit.SECONDS).contains("首帧"));
+                    assertTrue("Decoder input abandoned before handoff", enhanced.isValid());
                     decoder.setOutputSurface(original);
+                    renderer.close();
                 }
             }
             assertEquals(pictures.length, shown);
             assertTrue(submitted.isEmpty());
         } finally {
+            initialSize.complete(source);
             if (decoder != null) decoder.release();
             CompletableFuture<Void> stopped = new CompletableFuture<>();
             renderer.afterClose(() -> {
@@ -234,7 +252,7 @@ public final class DecoderSurfaceTest implements EglRenderer.Output {
     @Override public Context context() { return ApplicationProvider.getApplicationContext(); }
     @Override public boolean canStream() { return false; }
     @Override public Resolution.Size screen() { return window; }
-    @Override public Resolution.Size source() { return source; }
+    @Override public Resolution.Size source() { return initialSize.join(); }
     @Override public long nominalFrameInterval() { return 33_333_333L; }
     @Override public int thermalStatus() { return 0; }
     @Override public StatusIndicator.Layout statusLayout() { return null; }

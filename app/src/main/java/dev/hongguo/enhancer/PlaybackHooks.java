@@ -28,6 +28,7 @@ import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
@@ -585,10 +586,11 @@ final class PlaybackHooks implements CodecObserver.Listener {
         Session candidate = eligibleSession(outputOwner, param.thisObject, param.method, param.args, original, source, path);
         if (candidate == null) return;
         Settings prefs = candidate.applied;
-        if (!candidate.awaitingHost && usesRenderer(prefs)) {
-            Render next = candidate.prepareRender(prefs);
+        // Preserve the single-setter fast path on a player thread. Never wait for
+        // EGL on the UI thread. onBound() can switch the running player later.
+        if (!candidate.awaitingHost && usesRenderer(prefs) && Looper.myLooper() != Looper.getMainLooper()) {
+            Render next = candidate.prepareInline(prefs);
             if (next != null) param.args[0] = next.input;
-            else candidate.blockedModel = prefs.model();
         }
         param.setObjectExtra(SWAP, new Swap(old, candidate, original));
         if (candidate.render == null) {
@@ -968,6 +970,14 @@ final class PlaybackHooks implements CodecObserver.Listener {
         if (old == null) return;
         Session direct = players.get(codec);
         if (direct != null && decoderInputs.get(surface) == direct) return;
+        // Reasserting the same window while EGL starts must not cancel the
+        // in-progress handoff and create another GL context on every call.
+        if (direct != null && direct.path == OutputPath.CODEC && direct.original == surface
+                && old.display.get() == surface && direct.render == null && direct.blockedModel == null
+                && direct.current()) {
+            direct.owner.post(direct::applyLatest);
+            return;
+        }
         ended(codec);
         CodecBinding replacement = new CodecBinding(surface, old.format);
         replacement.started = old.started;
@@ -1156,11 +1166,14 @@ final class PlaybackHooks implements CodecObserver.Listener {
         final PowerManager power;
         final Application app;
         final Runnable originalStatus = this::showOriginal;
+        final Runnable hostTimeout = this::hostTimedOut;
+        private boolean waitingForLayout;
         final AtomicBoolean rebindOnPrepare = new AtomicBoolean();
         final AtomicBoolean reportedDisplaySurface = new AtomicBoolean();
         volatile String name;
         volatile boolean awaitingHost;
         volatile Render render;
+        private Render preparing;
         volatile boolean restoringOriginal;
         volatile Resolution.Size codecSize;
         volatile long nominalFrameInterval;
@@ -1226,18 +1239,25 @@ final class PlaybackHooks implements CodecObserver.Listener {
             if (target.visible && foreground && playing) Diagnostics.activeAlgorithm(actual);
         }
 
-        Render prepareRender(Settings prefs) {
+        Render prepareInline(Settings prefs) {
             Render next = new Render(this, prefs);
             try {
-                next.input = next.renderer.awaitInput();
+                next.input = next.renderer.awaitInput(550);
                 decoderInputs.put(next.input, this);
                 render = next;
                 return next;
+            } catch (TimeoutException slow) {
+                // Do not discard a cold EGL context or block this model for the
+                // entire episode. Wait asynchronously after the setter succeeds.
+                preparing = next;
+                Diagnostics.info(name + " EGL still preparing, keeping original surface");
             } catch (Exception | LinkageError failure) {
                 next.renderer.close();
+                blockedModel = prefs.model();
+                if (failure instanceof InterruptedException) Thread.currentThread().interrupt();
                 Diagnostics.warning(name + " original: EGL initialization unavailable", failure);
-                return null;
             }
+            return null;
         }
 
         void onBound() {
@@ -1325,15 +1345,39 @@ final class PlaybackHooks implements CodecObserver.Listener {
 
         Resolution.Size source() { return codecSize == null ? engine.source : codecSize; }
 
+        private void hostTimedOut() {
+            waitingForLayout = false;
+            if (!current()) return;
+            Render active = render;
+            if (hostReady()) applyLatest();
+            else if (active != null) restore(active, "等待播放窗口超时", false);
+        }
+
         void applyLatest() {
             Settings wanted = latest;
             if (!current() || wanted == null) return;
             if (!hostReady()) {
                 awaitingHost = true;
+                cancelPreparation();
                 Render active = render;
-                if (active != null) restore(active, "播放窗口已离开支持页面", false);
+                if (active == null) return;
+                // A retained texture can move before its new view is laid out.
+                // Do not extend this grace period on repeated callbacks.
+                PlaybackScene.Host host = target.host();
+                boolean waiting = host == PlaybackScene.Host.WAIT
+                        || (host == PlaybackScene.Host.ACCEPT && target.viewport == null);
+                if (waiting && usesRenderer(wanted) && !target.secure && !engine.restricted()) {
+                    if (!waitingForLayout) {
+                        waitingForLayout = true;
+                        owner.postDelayed(hostTimeout, 1200);
+                    }
+                } else {
+                    restore(active, "播放窗口已离开支持页面", false);
+                }
                 return;
             }
+            waitingForLayout = false;
+            owner.removeCallbacks(hostTimeout);
             boolean resolvedHost = awaitingHost;
             if (resolvedHost && !resolveHost()) return;
             Settings previous = applied;
@@ -1355,10 +1399,11 @@ final class PlaybackHooks implements CodecObserver.Listener {
             }
             if (!usesRenderer(wanted) || wanted.model() == blockedModel
                     || target.secure || engine.restricted()) {
+                cancelPreparation();
                 if (resolvedHost) showOriginal();
                 return;
             }
-            bindEnhancement(wanted);
+            prepareEnhancement(wanted);
         }
 
         private boolean resolveHost() {
@@ -1372,16 +1417,44 @@ final class PlaybackHooks implements CodecObserver.Listener {
             return true;
         }
 
-        private void bindEnhancement(Settings wanted) {
-            Render next = prepareRender(wanted);
-            if (next == null) {
-                blockedModel = wanted.model();
-                return;
-            }
-            if (!current() || !hostReady() || !wanted.equals(latest) || target.secure || engine.restricted()) {
-                detach(next);
-                if (current()) owner.post(this::applyLatest);
-                return;
+        private synchronized void cancelPreparation() {
+            if (preparing == null) return;
+            preparing.renderer.close();
+            preparing = null;
+        }
+
+        private synchronized void prepareEnhancement(Settings wanted) {
+            if (closed || render != null || restoringOriginal) return;
+            if (preparing == null) preparing = new Render(this, wanted);
+            Render next = preparing;
+            if (next.waitingForInput) return;
+            next.waitingForInput = true;
+            next.renderer.whenInputReady(owner, 4000, (input, error) -> bindPrepared(next, input, error));
+        }
+
+        private void bindPrepared(Render next, Surface input, Throwable error) {
+            Settings wanted = latest;
+            synchronized (this) {
+                // A later setter, surface reuse, a settings change or HDR metadata
+                // may have invalidated this candidate while its context was starting.
+                if (preparing != next) return;
+                preparing = null;
+                if (!current() || !hostReady() || restoringOriginal || !usesRenderer(wanted)
+                        || wanted.model() == blockedModel || target.secure || engine.restricted()) {
+                    next.renderer.close();
+                    if (current()) owner.post(this::applyLatest);
+                    return;
+                }
+                if (error != null || input == null || !input.isValid()) {
+                    next.renderer.close();
+                    blockedModel = wanted.model();
+                    Diagnostics.warning(name + " original: EGL initialization unavailable", error);
+                    return;
+                }
+                next.input = input;
+                next.renderer.settingsChanged(wanted);
+                decoderInputs.put(input, this);
+                render = next;
             }
             Object ownerPlayer = player.get();
             Object[] enhancedArgs = args.clone();
@@ -1403,6 +1476,7 @@ final class PlaybackHooks implements CodecObserver.Listener {
         void returnToOriginal(String reason) {
             if (comparison != null) comparison.invalidate();
             owner.post(() -> {
+                cancelPreparation();
                 Render active = render;
                 if (active != null && current()) restore(active, reason, true);
             });
@@ -1415,23 +1489,28 @@ final class PlaybackHooks implements CodecObserver.Listener {
             originalBound = false;
             comparisonFrame(null);
             decoderInputs.remove(active.input);
-            active.renderer.afterClose(() -> owner.post(() -> {
+            active.renderer.afterOutputDetached(() -> {
+                if (!owner.post(() -> restoreOutput(active, reason))) active.renderer.close();
+            });
+        }
+
+        private void restoreOutput(Render active, String reason) {
+            try {
                 if (!current() || render != active) return;
                 render = null;
                 restoringOriginal = false;
-                Object ownerPlayer = player.get();
-                try {
-                    if (!bindSurface(ownerPlayer, args)) {
-                        throw new IllegalStateException("Player rejected the original surface");
-                    }
-                    originalBound = true;
-                    showOriginal();
-                    Diagnostics.info(name + " restored original surface: " + reason);
-                    applyLatest();
-                } catch (Throwable failure) {
-                    Diagnostics.warning(name + " could not restore player output", failure);
+                if (!bindSurface(player.get(), args)) {
+                    throw new IllegalStateException("Player rejected the original surface");
                 }
-            }));
+                originalBound = true;
+                showOriginal();
+                Diagnostics.info(name + " restored original surface: " + reason);
+                applyLatest();
+            } catch (Throwable failure) {
+                Diagnostics.warning(name + " could not restore player output", failure);
+            } finally {
+                active.renderer.close();
+            }
         }
 
         private boolean bindSurface(Object ownerPlayer, Object[] args) throws Throwable {
@@ -1467,7 +1546,9 @@ final class PlaybackHooks implements CodecObserver.Listener {
         synchronized void close(String reason) {
             if (closed) return;
             closed = true;
+            cancelPreparation();
             owner.removeCallbacks(originalStatus);
+            owner.removeCallbacks(hostTimeout);
             Object ownerPlayer = player.get();
             synchronized (players) {
                 if (ownerPlayer != null) players.remove(ownerPlayer, this);
@@ -1485,6 +1566,7 @@ final class PlaybackHooks implements CodecObserver.Listener {
         final Session session;
         final EglRenderer renderer;
         private boolean reportedLocalOnly;
+        boolean waitingForInput;
         Surface input;
 
         Render(Session session, Settings settings) {

@@ -18,11 +18,13 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
-import java.util.Locale;
+import java.util.concurrent.TimeoutException;
+import java.util.function.BiConsumer;
 
 import static android.opengl.EGL14.*;
 import static android.opengl.GLES30.*;
@@ -58,6 +60,7 @@ final class EglRenderer {
     private final float[] matrix = new float[16];
     private final int[] dimension = new int[1];
     private final CompletableFuture<Surface> prepared = new CompletableFuture<>();
+    private final CompletableFuture<Void> outputDetached = new CompletableFuture<>();
     private final CompletableFuture<Void> stopped = new CompletableFuture<>();
     private EGLDisplay display = EGL_NO_DISPLAY;
     private EGLContext context = EGL_NO_CONTEXT;
@@ -73,6 +76,8 @@ final class EglRenderer {
     private Surface decoderSurface;
     private int oes;
     private volatile boolean closed;
+    private boolean retiring;
+    private boolean pending;
     private boolean started;
     private boolean firstFrame;
     private long firstFrameDeadline;
@@ -106,7 +111,9 @@ final class EglRenderer {
     private boolean optionsDirty;
     private final Runnable applySettings = this::applyRequestedSettings;
     private final Runnable redrawForScreen = () -> {
-        if (plan != null && destinationIsValid()) drawFrame(false);
+        if (!destinationIsValid()) return;
+        if (pending) drawFrameIfPending();
+        else if (plan != null) drawFrame(false);
     };
     private final Runnable retryWindow = () -> {
         if (plan == null || !destinationIsValid()) return;
@@ -130,12 +137,24 @@ final class EglRenderer {
         handler.post(this::prepare);
     }
 
-    Surface awaitInput() throws Exception {
-        return awaitInput(550);
-    }
-
     Surface awaitInput(int timeoutMs) throws Exception {
         return prepared.get(timeoutMs, TimeUnit.MILLISECONDS);
+    }
+
+    // EGL can take longer than a player setter may safely wait. Keep its original
+    // surface connected until the owner can switch to a fully prepared input.
+    void whenInputReady(Handler owner, int timeoutMs, BiConsumer<Surface, Throwable> callback) {
+        Runnable timeout = () -> prepared.completeExceptionally(new TimeoutException("EGL input not ready"));
+        if (!owner.postDelayed(timeout, timeoutMs)) {
+            close();
+            return;
+        }
+        prepared.whenComplete((input, error) -> {
+            owner.removeCallbacks(timeout);
+            if (!closed && !owner.post(() -> {
+                if (!closed) callback.accept(input, error);
+            })) close();
+        });
     }
 
     private void prepare() {
@@ -278,7 +297,6 @@ final class EglRenderer {
         interval = 33_333_333L;
     }
 
-    private boolean pending;
     private void drawFrameIfPending() {
         if (pending) drawFrame(true);
     }
@@ -321,13 +339,24 @@ final class EglRenderer {
     }
 
     private void drawFrame(boolean freshFrame) {
-        if (closed) return;
+        if (closed || retiring) return;
         if (!started) {
             pending = true;
             return;
         }
-        pending = false;
         try {
+            // A retained SurfaceTexture can be between two views. Do not render
+            // or upload until an eligible host takes ownership again.
+            if (!output.canPresent()) {
+                if (!destinationIsValid()) {
+                    fail("播放输出已失效", null);
+                    return;
+                }
+                if (freshFrame) pending = true;
+                stopRemote();
+                return;
+            }
+            if (freshFrame) pending = false;
             long began = System.nanoTime();
             Resolution.Size screen = output.screen();
             Resolution.Size previousScreen = screenUsed;
@@ -461,8 +490,13 @@ final class EglRenderer {
             pipeline.presentStatus(executed, plan.source(), stages, actualWindow,
                     newMetrics ? null : sample, statusLayout, settings.detailed());
 
-            if (!destinationIsValid() || !output.canPresent()) {
+            if (!destinationIsValid()) {
                 fail("播放输出已换绑", null);
+                return;
+            }
+            if (!output.canPresent()) {
+                optionsDirty = true;
+                stopRemote();
                 return;
             }
             if (!firstFrame) output.checkFirstFrame(actualWindow);
@@ -703,15 +737,50 @@ final class EglRenderer {
     }
 
     private void fail(String reason, Throwable failure) {
-        if (!beginClose()) return;
+        if (closed || retiring) return;
         Diagnostics.warning(session + " " + reason, failure);
-        // Release our producer on the original surface before restoring the player producer.
-        dispose();
+        detachOutput();
         output.failed(reason);
+    }
+
+    // The player needs the window back before it can switch its decoder. Keep
+    // the decoder's current BufferQueue alive until setOutputSurface returns.
+    void afterOutputDetached(Runnable callback) {
+        outputDetached.thenRun(callback);
+        if (!closed) handler.post(this::detachOutput);
+    }
+
+    private void detachOutput() {
+        if (closed || retiring) return;
+        retiring = true;
+        clearFirstFrameDeadline();
+        handler.removeCallbacks(retryWindow);
+        if (decoderTexture != null) release("input listener", () -> decoderTexture.setOnFrameAvailableListener(null));
+        release("remote", this::stopRemote);
+        if (window != EGL_NO_SURFACE) {
+            release("output window", () -> {
+                if (!eglMakeCurrent(display, bootstrap, bootstrap, context)) {
+                    eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+                }
+                eglDestroySurface(display, window);
+                window = EGL_NO_SURFACE;
+            });
+        }
+        resetBufferSize();
+        // A player Looper can exit before processing the handoff callback.
+        handler.postDelayed(this::close, 5000);
+        outputDetached.complete(null);
+    }
+
+    private void resetBufferSize() {
+        if (!bufferSizeChanged) return;
+        bufferSizeChanged = false;
+        if (destination.isValid()) release("buffer size", () -> OutputWindow.setBufferSize(destination, 0, 0));
     }
 
     void close() {
         if (!beginClose()) return;
+        prepared.cancel(false);
         handler.removeCallbacksAndMessages(null);
         handler.post(this::dispose);
     }
@@ -749,9 +818,7 @@ final class EglRenderer {
             if (pipeline != null) release("pipeline", pipeline::close);
             if (oes != 0) release("external texture", () -> glDeleteTextures(1, new int[]{oes}, 0));
             if (display != EGL_NO_DISPLAY) {
-                if (bufferSizeChanged && destination.isValid()) {
-                    release("buffer size", () -> OutputWindow.setBufferSize(destination, 0, 0));
-                }
+                resetBufferSize();
                 eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
                 if (window != EGL_NO_SURFACE) eglDestroySurface(display, window);
                 if (bootstrap != EGL_NO_SURFACE) eglDestroySurface(display, bootstrap);
@@ -763,6 +830,7 @@ final class EglRenderer {
             Diagnostics.warning(session + " releasing EGL", failure);
         } finally {
             if (totalFrames > 0) Diagnostics.info(session + " ended totalSubmitted=" + totalFrames);
+            outputDetached.complete(null);
             thread.quitSafely();
             stopped.complete(null);
         }
