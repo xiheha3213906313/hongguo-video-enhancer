@@ -57,7 +57,7 @@ record RemotePreferences(String host, int port, String fingerprint, String secre
                 .putString("host", host).putInt("port", port).putString("fingerprint", fingerprint)
                 .putString("secret", secret).putInt("profile", profile)
                 .putInt("upload", uploadMbps).putInt("download", downloadMbps)
-                .putLong("revision", System.currentTimeMillis()).apply();
-        context.getContentResolver().notifyChange(Settings.URI, null);
+                .putLong("revision", Math.max(System.currentTimeMillis(), revision(context) + 1)).apply();
+        context.getContentResolver().notifyChange(Settings.URI, null, 0);
     }
 }

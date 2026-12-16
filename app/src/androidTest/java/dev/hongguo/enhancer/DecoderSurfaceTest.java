@@ -13,7 +13,11 @@ import android.opengl.GLES30;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.SystemClock;
+import android.system.Os;
+import android.system.OsConstants;
+import android.system.StructTimeval;
 import android.view.Surface;
 
 import androidx.test.core.app.ApplicationProvider;
@@ -25,6 +29,8 @@ import org.junit.runner.RunWith;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -77,12 +83,18 @@ public final class DecoderSurfaceTest implements EglRenderer.Output {
     private byte[] roundTrip(Bundle args, byte[] config, byte[][] pictures) throws Exception {
         RemoteSpec spec = RemoteSpec.plan(VIDEO, new Resolution.Size(192, 320), nominalFrameInterval(),
                 RemoteWire.PASSTHROUGH, 360, 1, 2);
-        try (RemoteTls tls = new RemoteTls("127.0.0.1", Integer.parseInt(args.getString("testPort")),
-                args.getString("testPin"), args.getString("testSecret"))) {
-            var socket = tls.open();
-            socket.setSoTimeout(10_000);
-            var in = new DataInputStream(socket.getInputStream());
-            var out = new DataOutputStream(socket.getOutputStream());
+        var prefs = new RemotePreferences("127.0.0.1", Integer.parseInt(args.getString("testPort")),
+                args.getString("testPin"), args.getString("testSecret"), 360, 1, 2);
+        var released = new CompletableFuture<Thread>();
+        ParcelFileDescriptor[] pair = ParcelFileDescriptor.createSocketPair();
+        try (var player = pair[1];
+             var bridge = new RemoteTransportService.Bridge(pair[0], prefs,
+                     ignored -> released.complete(Thread.currentThread()))) {
+            Os.setsockoptTimeval(player.getFileDescriptor(), OsConstants.SOL_SOCKET,
+                    OsConstants.SO_RCVTIMEO, StructTimeval.fromMillis(10_000));
+            new Thread(bridge, "Test-TLS").start();
+            var in = new DataInputStream(new FileInputStream(player.getFileDescriptor()));
+            var out = new DataOutputStream(new FileOutputStream(player.getFileDescriptor()));
             RemoteWire.write(out, RemoteWire.START, spec.start(RemoteWire.AVC));
             assertEquals(0, expect(in, RemoteWire.READY).length);
             RemoteWire.write(out, RemoteWire.CONFIG, config);
@@ -101,6 +113,11 @@ public final class DecoderSurfaceTest implements EglRenderer.Output {
                 pictures[i] = Arrays.copyOfRange(response, RemoteWire.META_SIZE, response.length);
                 frames.decoderAccepted(returned);
             }
+            // Revoke a live stream just as the preferences listener or service teardown
+            // would. A synchronous Conscrypt close used to crash the settings process.
+            InstrumentationRegistry.getInstrumentation().runOnMainSync(bridge::close);
+            assertEquals("Player pipe still open after revocation", -1, in.read());
+            assertNotSame(Looper.getMainLooper().getThread(), released.get(5, TimeUnit.SECONDS));
             source = spec.output();
             return config;
         }

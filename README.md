@@ -152,7 +152,7 @@ adb install -r app/build/outputs/apk/compact/app-compact.apk
 | `python3 tools/verify.py wire` | Swift 6.2 以上可在 Linux 测协议。macOS 同时解析 MLX 依赖，需要 Swift 6.3 以上 |
 | `python3 tools/verify.py mac` | Apple 芯片 Mac 和上述 Xcode 工具链。构建并检查应用签名 |
 
-`device-server` 会先接收全部测试帧再播放，适合速度较慢的模拟器。它不检查硬件编码器和 100 ms 回显时限。设备测试无法代替红果真机验收。请按[诊断与验收](#诊断与验收)核实实际播放、回退和切集。
+`device-server` 使用连接服务的本地通道和 TLS 转发代码。收到全部测试帧后，从主线程触发与撤销配对相同的断开流程，检查播放器通道结束、TLS 在后台释放，再解码播放。测试使用临时配置，不绑定真实红果进程，不写入配对信息。它适合速度较慢的模拟器，不检查硬件编码器和 100 ms 回显时限。请按[诊断与验收](#诊断与验收)在真机上核实实际播放、回退和切集。
 
 ## 模型与许可
 
